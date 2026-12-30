@@ -1,0 +1,36 @@
+# Build & package caches
+/target/
+/node_modules/
+/dist/
+/dist_bin/
+/release_dist/
+
+# Local workspaces, backups, and personal audit reports (kept locally, never committed)
+/projects/
+/reports_archive/
+/00_*.md
+/01_*.md
+/02_*.md
+/03_*.md
+/04_*.md
+/05_*.md
+/06_*.md
+/07_*.md
+/08_*.md
+/09_*.md
+/SPEC.md
+/scripts/
+
+# Bundled Windows native binaries ship via GitHub Releases ZIP (keep Git history lean)
+/bin/
+
+# Temporary, lock-rotation, log, and environment files
+*.prev
+*.prev.exe
+*.prev_*
+*.log
+*.tmp
+.env
+.env.*
+.DS_Store
+Thumbs.db

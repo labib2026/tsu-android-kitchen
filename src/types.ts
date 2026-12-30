@@ -1,0 +1,793 @@
+export interface LogLine {
+  stream: string;
+  line: string;
+  timestamp: string;
+}
+
+export interface ManifestSummary {
+  total_entries: number;
+  ok_count: number;
+  required_ok: number;
+  required_total: number;
+  required_failed: number;
+}
+
+export interface ManifestBinary {
+  name: string;
+  required: boolean;
+  source_url: string | null;
+  path: string | null;
+  sha256: string | null;
+  detected_version: string | null;
+  exit_code: number | null;
+  status: string;
+  note: string | null;
+}
+
+export interface RuntimeDll {
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export interface OptionalExternalVerifier {
+  name: string;
+  status: string;
+  scope: string;
+  note: string;
+}
+
+export interface ToolManifest {
+  schema_version: number;
+  generated_at: string;
+  bin_dir: string;
+  backup_dir: string;
+  summary: ManifestSummary;
+  prerequisites: Record<string, { ok: boolean; value: string | null }>;
+  runtime_dlls: RuntimeDll[];
+  binaries: ManifestBinary[];
+  optional_external_verifiers?: OptionalExternalVerifier[];
+}
+
+export interface StockFileRecord {
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  imported_at: string;
+}
+
+export interface ProjectMeta {
+  slug: string;
+  name: string;
+  created_at: string;
+  stock_files: StockFileRecord[];
+}
+
+export interface ProjectSummary {
+  slug: string;
+  name: string;
+  path: string;
+  created_at: string;
+  stock_file_count: number;
+  work_image_count: number;
+  unpacked_partition_count: number;
+  stock_verified: boolean;
+}
+
+export interface StockFileStatus {
+  filename: string;
+  expected_sha256: string;
+  actual_sha256: string | null;
+  size_bytes: number;
+  ok: boolean;
+  reason: string | null;
+}
+
+export interface StockVerificationReport {
+  slug: string;
+  verified: boolean;
+  files: StockFileStatus[];
+}
+
+export interface WorkspacePartitionRow {
+  name: string;
+  source: string;
+  size_bytes: number;
+  kind: string;
+  magic_hex: string;
+  unpacked: boolean;
+  has_fs_config: boolean;
+  has_file_contexts: boolean;
+}
+
+export interface MetadataValidationReport {
+  partition: string;
+  total_paths: number;
+  missing_fs_config: string[];
+  missing_file_contexts: string[];
+  is_complete: boolean;
+}
+
+export interface AutoLabelPlan {
+  partition: string;
+  dry_run: boolean;
+  added_fs_config: Array<{ path: string; uid: number; gid: number; mode: string; capabilities: string | null }>;
+  added_file_contexts: Array<{ pattern: string; file_type: string | null; context: string }>;
+}
+
+export interface BootFileRow {
+  name: string;
+  location: string;
+  size_bytes: number;
+  kind: string;
+}
+
+export interface BootUnpackResult {
+  boot_image: string;
+  work_dir: string;
+  components: string[];
+  header_text: string | null;
+}
+
+export interface VbmetaInfo {
+  path: string;
+  magic: string;
+  avb_major: number;
+  avb_minor: number;
+  flags_raw: number;
+  flags_byte_0x7b: number;
+  hashtree_disabled: boolean;
+  verification_disabled: boolean;
+  release_string: string;
+}
+
+export interface FstabRow {
+  line_index: number;
+  raw_line: string;
+  is_entry: boolean;
+  src: string;
+  mount_point: string;
+  fs_type: string;
+  mount_flags: string;
+  fs_mgr_flags: string;
+  has_avb: boolean;
+  avb_flags: string[];
+  encryption_flag: string | null;
+}
+
+export interface FstabToggleEdit {
+  line_index: number;
+  disable_avb: boolean | null;
+  disable_encryption: boolean | null;
+}
+
+export interface DiffEntry {
+  path: string;
+  kind: string;
+  stock_sha256: string | null;
+  work_sha256: string | null;
+  stock_size: number | null;
+  work_size: number | null;
+}
+
+export interface MetadataDiffEntry {
+  path: string;
+  stock_meta: string | null;
+  work_meta: string | null;
+  stock_context: string | null;
+  work_context: string | null;
+}
+
+export interface PartitionDiff {
+  added: DiffEntry[];
+  removed: DiffEntry[];
+  content_changed: DiffEntry[];
+  metadata_changed: MetadataDiffEntry[];
+  unchanged_count: number;
+}
+
+export interface DebloatPreviewItem {
+  target: string;
+  resolved_rel_path: string;
+  exists: boolean;
+  is_dir: boolean;
+  size_bytes: number;
+}
+
+export interface DebloatResult {
+  project: string;
+  partition: string;
+  dry_run: boolean;
+  matched: DebloatPreviewItem[];
+  unmatched: string[];
+  total_bytes: number;
+  rollback_manifest_path: string | null;
+}
+
+export interface TarMd5Verification {
+  has_md5_trailer: boolean;
+  verified: boolean | null;
+  expected_md5: string | null;
+  actual_md5: string | null;
+  trailer_filename: string | null;
+  tar_byte_len: number;
+}
+
+export interface SamsungTarEntryInfo {
+  entry_name: string;
+  output_name: string;
+  compressed_size: number;
+  is_lz4: boolean;
+}
+
+export interface SamsungTarInspection {
+  path: string;
+  size_bytes: number;
+  md5: TarMd5Verification;
+  entries: SamsungTarEntryInfo[];
+}
+
+export interface ExtractedSamsungEntry {
+  entry_name: string;
+  output_filename: string;
+  output_path: string;
+  compressed_size: number;
+  decompressed_size: number;
+  sha256: string;
+  was_lz4: boolean;
+}
+
+export interface SamsungTarUnpackResult {
+  project: string;
+  archive_path: string;
+  output_dir: string;
+  md5: TarMd5Verification;
+  extracted: ExtractedSamsungEntry[];
+}
+
+export interface PropFileInfo {
+  rel_path: string;
+  partition: string;
+  size_bytes: number;
+  sha256: string;
+  has_backup: boolean;
+}
+
+export interface PropEntry {
+  line_number: number;
+  key: string;
+  value: string;
+  shadowed?: boolean;
+  shadowed_by_line?: number | null;
+}
+
+export interface ShadowedPropDuplicate {
+  key: string;
+  effective_line: number;
+  effective_value: string;
+  shadowed_line: number;
+  shadowed_value: string;
+  rule: string;
+}
+
+export interface PropPreset {
+  key: string;
+  suggested_value: string;
+  description: string;
+}
+
+export interface PropFileContent {
+  rel_path: string;
+  partition: string;
+  had_crlf: boolean;
+  has_backup: boolean;
+  total_lines: number;
+  entries: PropEntry[];
+  shadowed_duplicates?: ShadowedPropDuplicate[];
+  presets: PropPreset[];
+}
+
+export interface PropEdit {
+  op: "set" | "delete";
+  key: string;
+  value?: string | null;
+}
+
+export interface PropDiffChange {
+  key: string;
+  old_value: string;
+  new_value: string;
+}
+
+export interface PropDiff {
+  rel_path: string;
+  baseline: string;
+  added: PropEntry[];
+  removed: PropEntry[];
+  changed: PropDiffChange[];
+  total_changes: number;
+  shadowed_duplicates?: ShadowedPropDuplicate[];
+}
+
+export interface PropEditResult {
+  rel_path: string;
+  dry_run: boolean;
+  backup_path: string | null;
+  diff: PropDiff;
+  total_entries: number;
+}
+
+export interface FlashableZipConfig {
+  zip_name: string;
+  partitions: string[];
+  rom_name?: string | null;
+  version_str?: string | null;
+  device_assert?: string | null;
+  block_base?: string | null;
+  wipe_note: boolean;
+  dry_run: boolean;
+}
+
+export interface ZipCandidateImage {
+  filename: string;
+  partition_name: string;
+  source_folder: string;
+  path: string;
+  size_bytes: number;
+  kind: string;
+  valid: boolean;
+  warning: string | null;
+}
+
+export interface ZipPlannedEntry {
+  archive_path: string;
+  source_path: string | null;
+  source_folder: string;
+  size_bytes: number;
+  compression: string;
+  permissions: string;
+  kind: string | null;
+}
+
+export interface FlashableZipResult {
+  project: string;
+  dry_run: boolean;
+  output_zip: string | null;
+  sha256_path: string | null;
+  sha256: string | null;
+  estimated_size_bytes: number;
+  planned_entries: ZipPlannedEntry[];
+  updater_script: string;
+  warnings: string[];
+}
+
+export type PortDiffScope = "props" | "permissions" | "hardware_blobs" | "all";
+
+export interface PortDiffFileEntry {
+  normalized_path: string;
+  base_rel_path: string | null;
+  donor_rel_path: string | null;
+  status: string;
+  base_size: number | null;
+  donor_size: number | null;
+  base_sha256: string | null;
+  donor_sha256: string | null;
+}
+
+export interface PortDiffPropEntry {
+  normalized_file: string;
+  key: string;
+  status: string;
+  base_value: string | null;
+  donor_value: string | null;
+}
+
+export interface PortDiffSummary {
+  only_in_base: number;
+  only_in_donor: number;
+  content_changed: number;
+  unchanged: number;
+  prop_diffs: number;
+  prop_only_in_base: number;
+  prop_only_in_donor: number;
+  prop_value_changed: number;
+}
+
+export interface PortDiffReport {
+  base_project: string;
+  donor_project: string;
+  partition: string;
+  scope: PortDiffScope;
+  normalize_sar: boolean;
+  base_sar_detected: boolean;
+  donor_sar_detected: boolean;
+  summary: PortDiffSummary;
+  limit: number;
+  truncated: boolean;
+  files: PortDiffFileEntry[];
+  props: PortDiffPropEntry[];
+}
+
+export interface ApkFileInfo {
+  rel_path: string;
+  filename: string;
+  size_bytes: number;
+  category: "framework" | "priv-app" | "app" | "jar" | string;
+}
+
+export interface ApkToolStatus {
+  java_available: boolean;
+  java_version: string | null;
+  apktool_available: boolean;
+  signer_available: boolean;
+}
+
+export interface ApkLabWorkspace {
+  decoded_dirs: string[];
+  out_files: string[];
+  signed_files: string[];
+  frameworks: string[];
+}
+
+export interface ApkActionResult {
+  project: string;
+  action: string;
+  target: string;
+  output_path: string | null;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface SuperToolStatus {
+  lpunpack: boolean;
+  lpmake: boolean;
+  lpdumps: boolean;
+  simg2img: boolean;
+  img2simg: boolean;
+  missing: string[];
+  all_ready: boolean;
+}
+
+export interface SuperGroupReport {
+  name: string;
+  maximum_size: number;
+  used_bytes: number;
+  free_bytes: number;
+}
+
+export interface SuperPartitionReport {
+  name: string;
+  group_name: string;
+  attributes: string;
+  size_bytes: number;
+  slot_suffix: string | null;
+}
+
+export interface SuperInspectionReport {
+  source_path: string;
+  file_size_bytes: number;
+  is_sparse: boolean;
+  image_kind: string;
+  magic_hex: string;
+  super_device_size: number;
+  metadata_size: number;
+  metadata_slots: number;
+  block_size: number;
+  alignment: number;
+  slot_layout: string;
+  slot_index: number;
+  groups: SuperGroupReport[];
+  partitions: SuperPartitionReport[];
+  warnings: string[];
+}
+
+export interface SuperUnpackResult {
+  project: string;
+  output_dir: string;
+  metadata_path: string;
+  extracted_files: Array<{ name: string; path: string; size_bytes: number }>;
+  used_sparse_conversion: boolean;
+  metadata: SuperInspectionReport;
+}
+
+export interface SparseVerificationReport {
+  sparse_path: string;
+  sparse_file_bytes: number;
+  expected_raw_bytes: number | null;
+  header_raw_bytes: number;
+  block_size: number;
+  total_blocks: number;
+  total_chunks: number;
+  parsed_chunks: number;
+  parsed_output_blocks: number;
+  exceeded_4gib: boolean;
+  roundtrip_checked: boolean;
+  roundtrip_bytes: number | null;
+  passed: boolean;
+  errors: string[];
+}
+
+export interface SuperRepackResult {
+  project: string;
+  dry_run: boolean;
+  sparse: boolean;
+  output_image: string | null;
+  lpmake_command: string;
+  args: string[];
+  total_allocated_bytes: number;
+  device_size_bytes: number;
+  group_usage: SuperGroupReport[];
+  sparse_verification?: SparseVerificationReport | null;
+}
+
+export interface MagiskOverlayFile {
+  archive_path: string;
+  content?: string | null;
+  source_path?: string | null;
+}
+
+export interface MagiskModuleConfig {
+  id: string;
+  name: string;
+  version: string;
+  version_code: number;
+  author: string;
+  description: string;
+  customize_sh?: string | null;
+  service_sh?: string | null;
+  post_fs_data_sh?: string | null;
+  system_prop?: string | null;
+  replace_dirs: string[];
+  overlay_files: MagiskOverlayFile[];
+  output_zip_name?: string | null;
+  dry_run: boolean;
+}
+
+export interface MagiskBundledFile {
+  archive_path: string;
+  size_bytes: number;
+  permissions: string;
+}
+
+export interface MagiskBuildResult {
+  project: string;
+  module_id: string;
+  zip_name: string;
+  dry_run: boolean;
+  output_zip: string | null;
+  sha256_path: string | null;
+  sha256: string | null;
+  size_bytes: number;
+  files: MagiskBundledFile[];
+  module_prop: string;
+}
+
+export type AuditSeverity = "error" | "warn" | "info";
+export type AuditCategory =
+  | "selinux_props"
+  | "init_apex"
+  | "camera_xml"
+  | "swap_fstab"
+  | "size_collision";
+
+export interface AuditFinding {
+  severity: AuditSeverity;
+  category: AuditCategory;
+  message: string;
+  path: string | null;
+  base_path: string | null;
+  donor_path: string | null;
+}
+
+export interface RomAuditSummary {
+  error_count: number;
+  warn_count: number;
+  info_count: number;
+  boot_safe: boolean;
+}
+
+export interface RomAuditReport {
+  base_project: string;
+  donor_project: string;
+  summary: RomAuditSummary;
+  errors: AuditFinding[];
+  warnings: AuditFinding[];
+  info: AuditFinding[];
+}
+
+export interface BootHeaderInfo {
+  magic: string;
+  header_version: string;
+  header_version_num: number;
+  page_size: number;
+  kernel_size: number;
+  ramdisk_size: number;
+  second_size: number;
+  recovery_dtbo_size: number;
+  dtb_size: number;
+  signature_size: number;
+  os_version: string | null;
+  os_patch_level: string | null;
+  board_name: string | null;
+  cmdline: string;
+}
+
+export interface KernelConfigGroups {
+  swap_ram: Record<string, string>;
+  modern_android: Record<string, string>;
+  storage: Record<string, string>;
+}
+
+export interface IkconfigReport {
+  ikconfig_found: boolean;
+  kernel_compression: string;
+  total_config_keys: number;
+  groups: KernelConfigGroups | null;
+  note: string | null;
+}
+
+export interface RamdiskSummary {
+  present: boolean;
+  compression: string;
+  total_entries: number;
+  has_init: boolean;
+  has_sepolicy: boolean;
+  has_sswap: boolean;
+  fstabs: string[];
+  highlighted_entries: string[];
+  note: string | null;
+}
+
+export interface DtbEntry {
+  source: string;
+  offset: number;
+  size_bytes: number;
+  fdt_version: number;
+}
+
+export interface DtbReport {
+  dtb_count: number;
+  total_dtb_bytes: number;
+  dedicated_section_size: number;
+  embedded_in_kernel_count: number;
+  dtbs: DtbEntry[];
+}
+
+export interface BootKernelReport {
+  image_path: string;
+  image_size_bytes: number;
+  header: BootHeaderInfo;
+  ikconfig: IkconfigReport;
+  ramdisk: RamdiskSummary;
+  dtb: DtbReport;
+}
+
+export interface MissingDep {
+  binary: string;
+  needed: string;
+  bitness: string;
+  reason: string;
+}
+
+export interface BitnessMismatch {
+  binary: string;
+  needed: string;
+  expected_class: string;
+  found_class: string;
+  found_path: string;
+}
+
+export interface AssumedRuntimeDep {
+  binary: string;
+  needed: string;
+  bitness: string;
+}
+
+export interface ApexProvidedDep {
+  binary: string;
+  needed: string;
+  bitness: string;
+  apex_source: string;
+  classification: string;
+}
+
+export interface ElfDepsReport {
+  target_path: string;
+  search_dirs: string[];
+  scanned_count: number;
+  ok_count: number;
+  missing_count: number;
+  mismatch_count: number;
+  assumed_runtime_count: number;
+  apex_provided_count?: number;
+  skipped_non_elf: number;
+  missing: MissingDep[];
+  mismatches: BitnessMismatch[];
+  assumed_runtime: AssumedRuntimeDep[];
+  apex_provided?: ApexProvidedDep[];
+  note: string | null;
+}
+
+export interface CategoryCount {
+  raw_hits: number;
+  unique_groups: number;
+}
+
+export interface FaultSummaryCounts {
+  avc_denials: CategoryCount;
+  fatal_exceptions: CategoryCount;
+  native_crashes: CategoryCount;
+  linker_errors: CategoryCount;
+  anrs: CategoryCount;
+  kernel_panics: CategoryCount;
+}
+
+export interface AvcDenialEntry {
+  count: number;
+  scontext: string;
+  tcontext: string;
+  tclass: string;
+  perms: string;
+  permissive: boolean | null;
+  comm: string | null;
+  path_or_name: string | null;
+  sample: string | null;
+}
+
+export interface FatalExceptionEntry {
+  count: number;
+  process: string;
+  pid: number | null;
+  thread: string | null;
+  exception_type: string;
+  message: string | null;
+  top_frames: string[];
+  sample: string | null;
+}
+
+export interface NativeCrashEntry {
+  count: number;
+  binary: string;
+  signal: string;
+  fault_addr: string | null;
+  top_frame: string | null;
+  sample: string | null;
+}
+
+export interface LinkerErrorEntry {
+  count: number;
+  binary: string;
+  missing_ref: string | null;
+  reason: string;
+  sample: string | null;
+}
+
+export interface AnrEntry {
+  count: number;
+  package: string;
+  reason: string | null;
+  sample: string | null;
+}
+
+export interface KernelPanicEntry {
+  count: number;
+  kind: string;
+  summary: string;
+  sample: string | null;
+}
+
+export interface FaultLogReport {
+  log_path: string;
+  file_size_bytes: number;
+  total_lines: number;
+  max_items: number;
+  include_samples: boolean;
+  summary_counts: FaultSummaryCounts;
+  avc_denials: AvcDenialEntry[];
+  fatal_exceptions: FatalExceptionEntry[];
+  native_crashes: NativeCrashEntry[];
+  linker_errors: LinkerErrorEntry[];
+  anrs: AnrEntry[];
+  kernel_panics: KernelPanicEntry[];
+}

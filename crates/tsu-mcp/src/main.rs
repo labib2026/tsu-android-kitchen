@@ -1,0 +1,1332 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    schemars, tool, tool_handler, tool_router,
+    transport::stdio,
+    ErrorData as McpError, ServerHandler, ServiceExt,
+};
+use serde::Deserialize;
+use tracing_subscriber::EnvFilter;
+
+use tsu_core::apk_lab::{
+    decompile_apk, install_framework, rebuild_apk, scan_apks, sign_and_align_apk,
+};
+use tsu_core::bin_manager::BinManager;
+use tsu_core::boot_inspector::inspect_boot_kernel;
+use tsu_core::boot_lab::{inspect_vbmeta, unpack_boot};
+use tsu_core::diff_engine::diff_trees;
+use tsu_core::elf_deps::check_elf_deps;
+use tsu_core::fault_log::parse_fault_log;
+use tsu_core::magisk_builder::{build_magisk_module, MagiskModuleConfig, MagiskOverlayFile};
+use tsu_core::port_diff::{diff_projects, PortDiffScope};
+use tsu_core::metadata::{
+    auto_label_metadata, parse_file_contexts, parse_fs_config, serialize_file_contexts,
+    serialize_fs_config, validate_partition_metadata,
+};
+use tsu_core::project_manager::{
+    ensure_inside_root, resolve_backup_root, validate_filename, validate_slug, ProjectManager,
+};
+use tsu_core::prop_editor::{apply_prop_edits, read_prop_file, scan_prop_files, PropEdit};
+use tsu_core::rom_diff::compare_donor_base;
+use tsu_core::samsung_tar::unpack_samsung_tar;
+use tsu_core::script_runner::run_debloat;
+use tsu_core::selinux_verify::{
+    compile_cil_policy, compile_conf_policy, decompile_policy_to_cil, validate_contexts,
+    ContextMode,
+};
+use tsu_core::super_img::{inspect_super_image, repack_super_offline, unpack_super_selected};
+use tsu_core::twrp_import::{import_twrp_partition, TwrpImportOptions};
+use tsu_core::unpack_repack::{
+    inspect_image, repack_partition, unpack_partition, unpack_payload, unpack_super, ImageKind,
+};
+use tsu_core::vintf_check::check_vintf_bidirectional;
+use tsu_core::zip_builder::{build_flashable_zip, FlashableZipConfig};
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InspectImageParams {
+    #[schemars(description = "Absolute path inside projects/ or configured read-only backup root (TSU_BACKUP_ROOT)")]
+    path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UnpackPayloadParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Absolute path to payload.bin or OTA .zip inside projects/ or configured read-only backup root")]
+    payload_path: String,
+    #[schemars(description = "Optional list of partition names to extract (omit to extract all)")]
+    partitions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UnpackSuperParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Absolute path to super.img inside projects/ or configured read-only backup root")]
+    super_img_path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PartitionParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Partition name (e.g. system, vendor, product)")]
+    partition_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AutoLabelParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Partition name (e.g. system, vendor, product)")]
+    partition_name: String,
+    #[schemars(description = "When true, previews additions without modifying metadata files")]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RepackPartitionParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Partition name (e.g. system, vendor, product)")]
+    partition_name: String,
+    #[schemars(description = "When true, runs metadata coverage gate only without building image")]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InspectBootParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Image filename in work/images or stock/ (e.g. boot.img, init_boot.img, vbmeta.img)")]
+    boot_image_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DebloatPreviewParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Partition name inside work/partitions/")]
+    partition_name: String,
+    #[schemars(description = "List of relative APK/folder paths to preview removing")]
+    package_list: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UnpackSamsungTarParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Absolute path to Samsung Odin .tar.md5 or .tar archive inside configured read-only backup root or projects/<project>/stock/")]
+    archive_path: String,
+    #[schemars(description = "Optional filter list of entries or partition stems to extract (e.g. [\"system\", \"vendor\", \"boot\"])")]
+    entries: Option<Vec<String>>,
+    #[schemars(description = "Verify MD5 trailer before extracting (defaults to true)")]
+    verify_md5: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ListPropsParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Optional relative path under work/partitions/ (e.g. vendor/build.prop). Omit to list all discovered .prop files.")]
+    rel_path: Option<String>,
+    #[schemars(description = "Optional case-insensitive substring filter applied to keys and values when rel_path is provided")]
+    filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PropEditInput {
+    #[schemars(description = "Edit operation: 'set' or 'delete'")]
+    op: String,
+    #[schemars(description = "Android property key (e.g. ro.sf.lcd_density)")]
+    key: String,
+    #[schemars(description = "New value when op is 'set'")]
+    value: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct EditPropParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Relative path inside work/partitions/ (e.g. vendor/build.prop)")]
+    rel_path: String,
+    #[schemars(description = "Ordered list of set/delete property edits")]
+    edits: Vec<PropEditInput>,
+    #[schemars(description = "When true (default), previews diff without writing to disk")]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BuildFlashableZipParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Output zip filename (written strictly into projects/<project>/out/)")]
+    zip_name: String,
+    #[schemars(description = "List of partition images to include (e.g. [\"boot.img\", \"vendor.img\"])")]
+    partitions: Vec<String>,
+    #[schemars(description = "Optional ROM banner name printed in recovery")]
+    rom_name: Option<String>,
+    #[schemars(description = "Optional ro.product.device codename assert (omit/blank for universal ports)")]
+    device_assert: Option<String>,
+    #[schemars(description = "Optional block device base path (defaults to /dev/block/bootdevice/by-name)")]
+    block_base: Option<String>,
+    #[schemars(description = "When true (default), validates and previews without writing the .zip archive")]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ParseFaultLogParams {
+    #[schemars(description = "Absolute path to logcat.txt, last_kmsg, pmsg, or dmesg inside projects/ or configured read-only backup root")]
+    log_path: String,
+    #[schemars(description = "Maximum deduplicated items returned per category (default 25)")]
+    max_items: Option<usize>,
+    #[schemars(description = "Include one short raw sample line per deduplicated group (default true)")]
+    include_samples: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CheckElfDepsParams {
+    #[schemars(description = "Absolute path to a single ELF binary/.so or directory inside projects/ or configured read-only backup root")]
+    target_path: String,
+    #[schemars(description = "Optional list of library search directories (auto-derived from ROM root if omitted)")]
+    search_dirs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InspectBootKernelParams {
+    #[schemars(description = "Absolute path to boot.img, init_boot.img, or vendor_boot.img inside projects/ or configured read-only backup root")]
+    image_path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CompareDonorBaseParams {
+    #[schemars(description = "Base / real project slug (e.g. real_rom)")]
+    base_project: String,
+    #[schemars(description = "Donor project slug (e.g. donor_rom)")]
+    donor_project: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DiffProjectsParams {
+    #[schemars(description = "Base / real project slug (e.g. real_rom)")]
+    base_project: String,
+    #[schemars(description = "Donor project slug (e.g. donor_rom)")]
+    donor_project: String,
+    #[schemars(description = "Partition name (e.g. system, vendor, product)")]
+    partition: String,
+    #[schemars(description = "Porting diff scope: 'props' (default), 'permissions', 'hardware_blobs', or 'all'")]
+    scope: Option<String>,
+    #[schemars(description = "Auto-normalize SAR system/system/ vs classic system/ paths (default true)")]
+    normalize_sar: Option<bool>,
+    #[schemars(description = "Maximum number of entries returned (default 100)")]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ListApksParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Optional category filter: 'framework', 'priv-app', 'app', or 'jar'")]
+    category: Option<String>,
+    #[schemars(description = "Optional case-insensitive substring filter on filename or path")]
+    filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InspectSuperParams {
+    #[schemars(description = "Absolute path to super.img inside projects/ or configured read-only backup root")]
+    super_img_path: String,
+    #[schemars(description = "Slot index to inspect (default 0)")]
+    slot: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UnpackSuperSelectiveParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Absolute path to super.img inside projects/ or configured read-only backup root")]
+    super_img_path: String,
+    #[schemars(description = "Optional logical partition names to extract (e.g. [\"product_a\", \"mi_ext_a\"]). Omit to extract all.")]
+    partitions: Option<Vec<String>>,
+    #[schemars(description = "Slot index (default 0)")]
+    slot: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RepackSuperParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Emit sparse fastboot-ready super.img (--sparse, default true)")]
+    sparse: Option<bool>,
+    #[schemars(description = "When true (default), previews exact lpmake command and validates group/device bounds without writing super.img")]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MagiskOverlayInput {
+    #[schemars(description = "Path under system/ (e.g. system/etc/foo.conf)")]
+    archive_path: String,
+    #[schemars(description = "Inline text content (normalized to Unix LF)")]
+    content: Option<String>,
+    #[schemars(description = "Optional absolute host file path inside projects/ or configured read-only backup root")]
+    source_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BuildMagiskModuleParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Module id (lowercase alphanumeric + underscores only, e.g. tsu_debloat_v1)")]
+    id: String,
+    #[schemars(description = "Display name in Magisk Manager")]
+    name: String,
+    #[schemars(description = "Version string (e.g. 1.0.0)")]
+    version: String,
+    #[schemars(description = "Numeric versionCode (e.g. 100)")]
+    version_code: u32,
+    #[schemars(description = "Author name")]
+    author: String,
+    #[schemars(description = "Short description")]
+    description: String,
+    #[schemars(description = "Optional customize.sh content (normalized to LF, mode 0755)")]
+    customize_sh: Option<String>,
+    #[schemars(description = "Optional service.sh content (normalized to LF, mode 0755)")]
+    service_sh: Option<String>,
+    #[schemars(description = "Optional post-fs-data.sh content (normalized to LF, mode 0755)")]
+    post_fs_data_sh: Option<String>,
+    #[schemars(description = "Optional system.prop content (normalized to LF, mode 0644)")]
+    system_prop: Option<String>,
+    #[schemars(description = "Directories to replace/debloat systemlessly via empty .replace markers")]
+    replace_dirs: Option<Vec<String>>,
+    #[schemars(description = "Additional files placed under system/ overlay")]
+    overlay_files: Option<Vec<MagiskOverlayInput>>,
+    #[schemars(description = "Optional output zip filename (defaults to <id>_v<version>.zip)")]
+    output_zip_name: Option<String>,
+    #[schemars(description = "When true (default), previews module.prop and file list without writing zip")]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ApkActionParams {
+    #[schemars(description = "Project slug under the configured projects directory (TSU_PROJECTS_DIR or <exe_dir>/projects)")]
+    project: String,
+    #[schemars(description = "Action: 'install_framework', 'decompile', 'rebuild', 'sign', or 'verify'")]
+    action: String,
+    #[schemars(description = "Relative path under work/partitions/ (or decoded dir name for rebuild, or lab APK path for sign/verify)")]
+    target: String,
+    #[schemars(description = "Skip smali disassembly during decompile (faster resource-only edits)")]
+    no_src: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CheckVintfParams {
+    #[schemars(description = "Optional framework manifest XML paths (for Vendor matrix vs Framework manifest check)")]
+    framework_manifests: Option<Vec<String>>,
+    #[schemars(description = "Optional framework compatibility_matrix XML paths (for Framework matrix vs Vendor manifest check)")]
+    framework_matrices: Option<Vec<String>>,
+    #[schemars(description = "Optional vendor manifest XML paths (for Framework matrix vs Vendor manifest check)")]
+    vendor_manifests: Option<Vec<String>>,
+    #[schemars(description = "Optional vendor compatibility_matrix XML paths (for Vendor matrix vs Framework manifest check)")]
+    vendor_matrices: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CompileCilPolicyParams {
+    #[schemars(description = "Project slug under the configured projects directory (outputs written under out/)")]
+    project: String,
+    #[schemars(description = "List of .cil policy input paths inside projects/ or configured read-only backup root")]
+    cil_paths: Vec<String>,
+    #[schemars(description = "Output binary sepolicy filename under projects/<project>/out/ (default: sepolicy)")]
+    out_sepolicy_name: Option<String>,
+    #[schemars(description = "Output file_contexts filename under projects/<project>/out/ (default: file_contexts.compiled)")]
+    out_fc_name: Option<String>,
+    #[schemars(description = "SELinux binary policy version (default: 30)")]
+    policy_ver: Option<u32>,
+    #[schemars(description = "Pass -N to skip neverallow checks (default: false)")]
+    disable_neverallow: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ValidateSelinuxContextsParams {
+    #[schemars(description = "Path to compiled binary sepolicy inside projects/ or configured read-only backup root")]
+    sepolicy_path: String,
+    #[schemars(description = "Context file path(s) inside projects/ or configured read-only backup root")]
+    context_paths: Vec<String>,
+    #[schemars(description = "Validation mode: 'file_contexts' (default), 'service_contexts' (-s), or 'property_contexts' (-p)")]
+    mode: Option<String>,
+    #[schemars(description = "Allow empty context files (-e, default: false)")]
+    allow_empty: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RunCheckpolicyParams {
+    #[schemars(description = "Project slug under the configured projects directory (output written under out/)")]
+    project: String,
+    #[schemars(description = "Action: 'compile_bin' (.conf -> binary), 'export_cil' (.conf -> .cil), or 'decompile_cil' (binary sepolicy -> .cil)")]
+    action: String,
+    #[schemars(description = "Input policy.conf or binary sepolicy path inside projects/ or configured read-only backup root")]
+    input_path: String,
+    #[schemars(description = "Output filename under projects/<project>/out/")]
+    output_name: String,
+    #[schemars(description = "SELinux binary policy version for compile_bin (15..=33, default: 30)")]
+    policy_ver: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ImportTwrpBackupParams {
+    #[schemars(description = "Project slug under the configured projects directory (outputs written under work/twrp_import/)")]
+    project: String,
+    #[schemars(description = "Directory containing TWRP .ext4.win / .ext4.win000.. archives inside projects/ or configured read-only backup root")]
+    backup_dir: String,
+    #[schemars(description = "Partition stem to import (e.g. 'system', 'vendor'); 'data*' partitions are strictly refused")]
+    partition: String,
+    #[schemars(description = "Verify matching .sha2 sidecar digests before extracting (default: true)")]
+    verify_sha2: Option<bool>,
+    #[schemars(description = "Strip redundant leading '<partition>/' path prefix when extracting (default: false)")]
+    strip_partition_prefix: Option<bool>,
+}
+
+#[derive(Clone)]
+struct TsuMcpServer {
+    bin_mgr: BinManager,
+    pm: ProjectManager,
+    #[allow(dead_code)]
+    tool_router: ToolRouter<Self>,
+}
+
+impl TsuMcpServer {
+    fn new() -> Self {
+        Self {
+            bin_mgr: BinManager::discover(),
+            pm: ProjectManager::default_root(),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn json_ok<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
+        let text = serde_json::to_string_pretty(value)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    fn to_mcp_err(err: impl std::fmt::Display) -> McpError {
+        McpError::invalid_params(err.to_string(), None)
+    }
+
+    fn validate_read_path(&self, raw: &str) -> Result<PathBuf, McpError> {
+        let p = Path::new(raw);
+        if let Ok(ok) = ensure_inside_root(self.pm.projects_root(), p) {
+            return Ok(ok);
+        }
+        if let Some(backup_root) = resolve_backup_root() {
+            if let Ok(ok) = ensure_inside_root(&backup_root, p) {
+                return Ok(ok);
+            }
+            return Err(McpError::invalid_params(
+                format!(
+                    "Path sandbox violation: '{raw}' must be inside '{}' or '{}'",
+                    self.pm.projects_root().display(),
+                    backup_root.display()
+                ),
+                None,
+            ));
+        }
+        Err(McpError::invalid_params(
+            format!(
+                "Path sandbox violation: '{raw}' must be inside '{}' (or set TSU_BACKUP_ROOT for a read-only backup folder)",
+                self.pm.projects_root().display()
+            ),
+            None,
+        ))
+    }
+
+    fn validate_samsung_archive_path(&self, slug: &str, raw: &str) -> Result<PathBuf, McpError> {
+        let p = Path::new(raw);
+        let project_stock = self
+            .pm
+            .project_dir(slug)
+            .map_err(Self::to_mcp_err)?
+            .join("stock");
+        if let Ok(ok) = ensure_inside_root(&project_stock, p) {
+            return Ok(ok);
+        }
+        if let Some(backup_root) = resolve_backup_root() {
+            if let Ok(ok) = ensure_inside_root(&backup_root, p) {
+                return Ok(ok);
+            }
+            return Err(McpError::invalid_params(
+                format!(
+                    "Path sandbox violation: '{raw}' must be inside '{}' or '{}'",
+                    project_stock.display(),
+                    backup_root.display()
+                ),
+                None,
+            ));
+        }
+        Err(McpError::invalid_params(
+            format!(
+                "Path sandbox violation: '{raw}' must be inside '{}' (or set TSU_BACKUP_ROOT for a read-only backup folder)",
+                project_stock.display()
+            ),
+            None,
+        ))
+    }
+}
+
+#[tool_router]
+impl TsuMcpServer {
+    #[tool(description = "Returns bin/manifest.json binary health status, SHA-256 hashes, and detected versions.")]
+    async fn tsu_tool_health(&self) -> Result<CallToolResult, McpError> {
+        let manifest = self.bin_mgr.load_manifest().map_err(Self::to_mcp_err)?;
+        Self::json_ok(&manifest)
+    }
+
+    #[tool(description = "Lists all TSU Android Kitchen projects and their stock/ SHA-256 verification status.")]
+    async fn tsu_list_projects(&self) -> Result<CallToolResult, McpError> {
+        let projects = self.pm.list_projects().map_err(Self::to_mcp_err)?;
+        Self::json_ok(&projects)
+    }
+
+    #[tool(description = "Detects Android image magic (sparse/raw/AVB0/EROFS/EXT4/F2FS/payload/super/boot/SamsungTar/Lz4Image) read-only.")]
+    async fn tsu_inspect_image(
+        &self,
+        Parameters(params): Parameters<InspectImageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let safe = self.validate_read_path(&params.path)?;
+        let info = inspect_image(&safe).map_err(Self::to_mcp_err)?;
+        Self::json_ok(&info)
+    }
+
+    #[tool(description = "Extracts all or selected partitions from payload.bin / OTA zip into project work/images/.")]
+    async fn tsu_unpack_payload(
+        &self,
+        Parameters(params): Parameters<UnpackPayloadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let safe_payload = self.validate_read_path(&params.payload_path)?;
+        let out_dir = unpack_payload(
+            &self.bin_mgr,
+            &self.pm,
+            &params.project,
+            &safe_payload,
+            params.partitions.as_deref(),
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&serde_json::json!({
+            "project": params.project,
+            "output_dir": out_dir,
+            "status": "ok"
+        }))
+    }
+
+    #[tool(description = "Unpacks dynamic super.img into work/images/ and saves parsed group/slot metadata to super_meta.json.")]
+    async fn tsu_unpack_super(
+        &self,
+        Parameters(params): Parameters<UnpackSuperParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let safe_super = self.validate_read_path(&params.super_img_path)?;
+        let meta = unpack_super(&self.bin_mgr, &self.pm, &params.project, &safe_super, None, None)
+            .await
+            .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&meta)
+    }
+
+    #[tool(description = "Extracts a partition image (auto sparse-to-raw) into work/partitions/ along with fs_config/file_contexts.")]
+    async fn tsu_unpack_partition(
+        &self,
+        Parameters(params): Parameters<PartitionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition_name).map_err(Self::to_mcp_err)?;
+        let res = unpack_partition(
+            &self.bin_mgr,
+            &self.pm,
+            &params.project,
+            &params.partition_name,
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Validates fs_config and file_contexts coverage for an unpacked partition and reports missing paths.")]
+    async fn tsu_validate_metadata(
+        &self,
+        Parameters(params): Parameters<PartitionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition_name).map_err(Self::to_mcp_err)?;
+        let dir = self.pm.project_dir(&params.project).map_err(Self::to_mcp_err)?;
+        let clean = params
+            .partition_name
+            .strip_suffix(".img")
+            .unwrap_or(&params.partition_name);
+        let part_root = dir.join("work/partitions").join(clean);
+        let fs_cfg_path = dir.join("work/config").join(format!("{clean}_fs_config"));
+        let fc_path = dir.join("work/config").join(format!("{clean}_file_contexts"));
+        let fs_entries = if fs_cfg_path.is_file() {
+            parse_fs_config(&fs::read_to_string(&fs_cfg_path).map_err(Self::to_mcp_err)?)
+                .map_err(Self::to_mcp_err)?
+        } else {
+            Vec::new()
+        };
+        let fc_entries = if fc_path.is_file() {
+            parse_file_contexts(&fs::read_to_string(&fc_path).map_err(Self::to_mcp_err)?)
+                .map_err(Self::to_mcp_err)?
+        } else {
+            Vec::new()
+        };
+        let report = validate_partition_metadata(clean, &part_root, &fs_entries, &fc_entries)
+            .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Inherits nearest parent directory UID/GID and SELinux context for uncovered files in a partition.")]
+    async fn tsu_auto_label_metadata(
+        &self,
+        Parameters(params): Parameters<AutoLabelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition_name).map_err(Self::to_mcp_err)?;
+        let dir = self.pm.project_dir(&params.project).map_err(Self::to_mcp_err)?;
+        let clean = params
+            .partition_name
+            .strip_suffix(".img")
+            .unwrap_or(&params.partition_name);
+        let part_root = dir.join("work/partitions").join(clean);
+        let fs_cfg_path = dir.join("work/config").join(format!("{clean}_fs_config"));
+        let fc_path = dir.join("work/config").join(format!("{clean}_file_contexts"));
+        let mut fs_entries = if fs_cfg_path.is_file() {
+            parse_fs_config(&fs::read_to_string(&fs_cfg_path).map_err(Self::to_mcp_err)?)
+                .map_err(Self::to_mcp_err)?
+        } else {
+            Vec::new()
+        };
+        let mut fc_entries = if fc_path.is_file() {
+            parse_file_contexts(&fs::read_to_string(&fc_path).map_err(Self::to_mcp_err)?)
+                .map_err(Self::to_mcp_err)?
+        } else {
+            Vec::new()
+        };
+        let plan = auto_label_metadata(
+            clean,
+            &part_root,
+            &mut fs_entries,
+            &mut fc_entries,
+            params.dry_run,
+        )
+        .map_err(Self::to_mcp_err)?;
+        if !params.dry_run {
+            fs::create_dir_all(dir.join("work/config")).map_err(Self::to_mcp_err)?;
+            fs::write(&fs_cfg_path, serialize_fs_config(&fs_entries)).map_err(Self::to_mcp_err)?;
+            fs::write(&fc_path, serialize_file_contexts(&fc_entries)).map_err(Self::to_mcp_err)?;
+        }
+        Self::json_ok(&plan)
+    }
+
+    #[tool(description = "Compares stock vs work partition trees (added, removed, content_changed, metadata_changed).")]
+    async fn tsu_diff_partition(
+        &self,
+        Parameters(params): Parameters<PartitionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition_name).map_err(Self::to_mcp_err)?;
+        let dir = self.pm.project_dir(&params.project).map_err(Self::to_mcp_err)?;
+        let clean = params
+            .partition_name
+            .strip_suffix(".img")
+            .unwrap_or(&params.partition_name);
+        let stock_tree = dir.join("stock/partitions").join(clean);
+        let work_tree = dir.join("work/partitions").join(clean);
+        let stock_fs_p = dir.join("stock/config").join(format!("{clean}_fs_config"));
+        let work_fs_p = dir.join("work/config").join(format!("{clean}_fs_config"));
+        let stock_fc_p = dir.join("stock/config").join(format!("{clean}_file_contexts"));
+        let work_fc_p = dir.join("work/config").join(format!("{clean}_file_contexts"));
+
+        let s_fs = stock_fs_p
+            .is_file()
+            .then(|| fs::read_to_string(&stock_fs_p).ok().and_then(|t| parse_fs_config(&t).ok()))
+            .flatten();
+        let w_fs = work_fs_p
+            .is_file()
+            .then(|| fs::read_to_string(&work_fs_p).ok().and_then(|t| parse_fs_config(&t).ok()))
+            .flatten();
+        let s_fc = stock_fc_p
+            .is_file()
+            .then(|| fs::read_to_string(&stock_fc_p).ok().and_then(|t| parse_file_contexts(&t).ok()))
+            .flatten();
+        let w_fc = work_fc_p
+            .is_file()
+            .then(|| fs::read_to_string(&work_fc_p).ok().and_then(|t| parse_file_contexts(&t).ok()))
+            .flatten();
+
+        let diff = diff_trees(
+            clean,
+            &stock_tree,
+            &work_tree,
+            s_fs.as_deref(),
+            w_fs.as_deref(),
+            s_fc.as_deref(),
+            w_fc.as_deref(),
+        )
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&diff)
+    }
+
+    #[tool(description = "Runs the pre-build metadata coverage gate and repacks an EROFS partition into out/.")]
+    async fn tsu_repack_partition(
+        &self,
+        Parameters(params): Parameters<RepackPartitionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition_name).map_err(Self::to_mcp_err)?;
+        let res = repack_partition(
+            &self.bin_mgr,
+            &self.pm,
+            &params.project,
+            &params.partition_name,
+            params.dry_run,
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Unpacks boot.img/init_boot.img with magiskboot or inspects vbmeta.img AVB0 header flags read-only.")]
+    async fn tsu_inspect_boot(
+        &self,
+        Parameters(params): Parameters<InspectBootParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.boot_image_name).map_err(Self::to_mcp_err)?;
+        let dir = self.pm.project_dir(&params.project).map_err(Self::to_mcp_err)?;
+        let path = {
+            let w = dir.join("work/images").join(&params.boot_image_name);
+            if w.is_file() {
+                w
+            } else {
+                dir.join("stock").join(&params.boot_image_name)
+            }
+        };
+        if !path.is_file() {
+            return Err(McpError::invalid_params(
+                format!("Image '{}' not found in work/images/ or stock/", params.boot_image_name),
+                None,
+            ));
+        }
+        let info = inspect_image(&path).map_err(Self::to_mcp_err)?;
+        if info.kind == ImageKind::AvbVbmeta {
+            let vb = inspect_vbmeta(&path).map_err(Self::to_mcp_err)?;
+            return Self::json_ok(&serde_json::json!({
+                "kind": "vbmeta",
+                "vbmeta": vb
+            }));
+        }
+        let unpacked = unpack_boot(
+            &self.bin_mgr,
+            &self.pm,
+            &params.project,
+            &params.boot_image_name,
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&serde_json::json!({
+            "kind": "boot",
+            "unpacked": unpacked
+        }))
+    }
+
+    #[tool(description = "Dry-run preview only of debloat package list inside work/partitions/ (never deletes from stock/).")]
+    async fn tsu_debloat_preview(
+        &self,
+        Parameters(params): Parameters<DebloatPreviewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition_name).map_err(Self::to_mcp_err)?;
+        let res = run_debloat(
+            &self.pm,
+            &params.project,
+            &params.partition_name,
+            &params.package_list,
+            true,
+        )
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Verifies optional .tar.md5 checksum trailer and selectively extracts Samsung Odin .tar/.tar.md5 (auto-decompressing .img.lz4 frames) into projects/<project>/work/images/.")]
+    async fn tsu_unpack_samsung_tar(
+        &self,
+        Parameters(params): Parameters<UnpackSamsungTarParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let safe_archive = self.validate_samsung_archive_path(&params.project, &params.archive_path)?;
+        let res = unpack_samsung_tar(
+            &self.pm,
+            &params.project,
+            &safe_archive,
+            params.entries,
+            params.verify_md5.unwrap_or(true),
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Lists auto-discovered Android .prop files across unpacked partitions when rel_path is omitted, or returns parsed key-value entries (with optional filter) for a specific file.")]
+    async fn tsu_list_props(
+        &self,
+        Parameters(params): Parameters<ListPropsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        match params.rel_path {
+            None => {
+                let files = scan_prop_files(&self.pm, &params.project).map_err(Self::to_mcp_err)?;
+                Self::json_ok(&files)
+            }
+            Some(rel) => {
+                let content = read_prop_file(
+                    &self.pm,
+                    &params.project,
+                    &rel,
+                    params.filter.as_deref(),
+                )
+                .map_err(Self::to_mcp_err)?;
+                Self::json_ok(&content)
+            }
+        }
+    }
+
+    #[tool(description = "Applies structured set/delete edits to an Android .prop file strictly inside work/partitions/, enforcing Unix LF endings and auto-backing up on first edit (defaults to dry_run=true).")]
+    async fn tsu_edit_prop(
+        &self,
+        Parameters(params): Parameters<EditPropParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let edits: Vec<PropEdit> = params
+            .edits
+            .into_iter()
+            .map(|e| PropEdit {
+                op: e.op,
+                key: e.key,
+                value: e.value,
+            })
+            .collect();
+        let res = apply_prop_edits(
+            &self.pm,
+            &params.project,
+            &params.rel_path,
+            &edits,
+            params.dry_run.unwrap_or(true),
+        )
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Validates inputs, generates LF Edify updater-script + POSIX update-binary, and builds (or previews when dry_run=true, the default) a TWRP/OrangeFox pure ZIP32 archive (zero ZIP64 headers) with SHA-256 sidecar in out/.")]
+    async fn tsu_build_flashable_zip(
+        &self,
+        Parameters(params): Parameters<BuildFlashableZipParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let cfg = FlashableZipConfig {
+            zip_name: params.zip_name,
+            partitions: params.partitions,
+            rom_name: params.rom_name,
+            version_str: Some(env!("CARGO_PKG_VERSION").to_string()),
+            device_assert: params.device_assert,
+            block_base: params.block_base,
+            wipe_note: true,
+            dry_run: params.dry_run.unwrap_or(true),
+        };
+        let res = build_flashable_zip(&self.pm, &params.project, cfg, None, None)
+            .await
+            .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Read-only SAR-aware cross-project porting diff comparing base vs donor unpacked partitions (props, permissions, hardware_blobs, or all).")]
+    async fn tsu_diff_projects(
+        &self,
+        Parameters(params): Parameters<DiffProjectsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.base_project).map_err(Self::to_mcp_err)?;
+        validate_slug(&params.donor_project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.partition).map_err(Self::to_mcp_err)?;
+        let scope = PortDiffScope::from_str_loose(params.scope.as_deref());
+        let report = diff_projects(
+            self.pm.projects_root(),
+            &params.base_project,
+            &params.donor_project,
+            &params.partition,
+            scope,
+            params.normalize_sar.unwrap_or(true),
+            true,
+            params.limit.unwrap_or(100),
+        )
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Read-only discovery of .apk and .jar files across unpacked partitions in work/partitions/.")]
+    async fn tsu_list_apks(
+        &self,
+        Parameters(params): Parameters<ListApksParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let list = scan_apks(
+            &self.pm,
+            &params.project,
+            params.category.as_deref(),
+            params.filter.as_deref(),
+        )
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&list)
+    }
+
+    #[tool(description = "Runs sandboxed APK Lab actions (install_framework, decompile, rebuild, sign, verify) using apktool 3.x and uber-apk-signer inside work/apk_lab/.")]
+    async fn tsu_apk_action(
+        &self,
+        Parameters(params): Parameters<ApkActionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let res = match params.action.trim().to_ascii_lowercase().as_str() {
+            "install_framework" => {
+                install_framework(&self.bin_mgr, &self.pm, &params.project, &params.target, None, None)
+                    .await
+            }
+            "decompile" => {
+                decompile_apk(
+                    &self.bin_mgr,
+                    &self.pm,
+                    &params.project,
+                    &params.target,
+                    params.no_src.unwrap_or(false),
+                    None,
+                    None,
+                )
+                .await
+            }
+            "rebuild" => {
+                rebuild_apk(&self.bin_mgr, &self.pm, &params.project, &params.target, None, None)
+                    .await
+            }
+            "sign" => {
+                sign_and_align_apk(
+                    &self.bin_mgr,
+                    &self.pm,
+                    &params.project,
+                    &params.target,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+            }
+            "verify" => {
+                sign_and_align_apk(
+                    &self.bin_mgr,
+                    &self.pm,
+                    &params.project,
+                    &params.target,
+                    true,
+                    None,
+                    None,
+                )
+                .await
+            }
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("Unsupported action '{other}': expected install_framework, decompile, rebuild, sign, or verify"),
+                    None,
+                ));
+            }
+        }
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Inspects raw or Android sparse super.img read-only via lpdumps.exe, returning device size, A/B vs non-A/B layout, group caps/free space, and logical partitions.")]
+    async fn inspect_super(
+        &self,
+        Parameters(params): Parameters<InspectSuperParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let safe_super = self.validate_read_path(&params.super_img_path)?;
+        let report = inspect_super_image(
+            &self.bin_mgr,
+            &safe_super,
+            params.slot.unwrap_or(0),
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Selectively extracts all or chosen logical partitions from raw/sparse super.img (auto simg2img) into projects/<project>/work/super_unpacked/ and saves super_meta.json.")]
+    async fn unpack_super(
+        &self,
+        Parameters(params): Parameters<UnpackSuperSelectiveParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let safe_super = self.validate_read_path(&params.super_img_path)?;
+        let res = unpack_super_selected(
+            &self.bin_mgr,
+            &self.pm,
+            &params.project,
+            &safe_super,
+            params.partitions.as_deref(),
+            params.slot.unwrap_or(0),
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Generates (or builds offline when dry_run=false) a safe lpmake super.img repack using recorded super_meta.json, enforcing strict group and device size bounds.")]
+    async fn repack_super(
+        &self,
+        Parameters(params): Parameters<RepackSuperParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let res = repack_super_offline(
+            &self.bin_mgr,
+            &self.pm,
+            &params.project,
+            params.sparse.unwrap_or(true),
+            params.dry_run.unwrap_or(true),
+            None,
+            None,
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Scaffolds and packages a pure-ZIP32 systemless Magisk module (LF endings, forward-slash paths, .replace debloat markers, and .sha256 sidecar) into projects/<project>/out/.")]
+    async fn build_magisk_module(
+        &self,
+        Parameters(params): Parameters<BuildMagiskModuleParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let mut overlay_files = Vec::new();
+        for ov in params.overlay_files.unwrap_or_default() {
+            let safe_src = match ov.source_path {
+                Some(ref raw) if !raw.trim().is_empty() => Some(self.validate_read_path(raw)?),
+                _ => None,
+            };
+            overlay_files.push(MagiskOverlayFile {
+                archive_path: ov.archive_path,
+                content: ov.content,
+                source_path: safe_src,
+            });
+        }
+        let cfg = MagiskModuleConfig {
+            id: params.id,
+            name: params.name,
+            version: params.version,
+            version_code: params.version_code,
+            author: params.author,
+            description: params.description,
+            customize_sh: params.customize_sh,
+            service_sh: params.service_sh,
+            post_fs_data_sh: params.post_fs_data_sh,
+            system_prop: params.system_prop,
+            replace_dirs: params.replace_dirs.unwrap_or_default(),
+            overlay_files,
+            output_zip_name: params.output_zip_name,
+            dry_run: params.dry_run.unwrap_or(true),
+        };
+        let res = build_magisk_module(&self.pm, &params.project, &cfg).map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Runs the 5-check Pre-Pack Donor vs. Base Compatibility Gate (SELinux property contexts, init .rc/APEX services, camera XML vs libmmcamera_*.so, swap/fstab, and size/NTFS case collisions).")]
+    async fn compare_donor_base(
+        &self,
+        Parameters(params): Parameters<CompareDonorBaseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.base_project).map_err(Self::to_mcp_err)?;
+        validate_slug(&params.donor_project).map_err(Self::to_mcp_err)?;
+        let report = compare_donor_base(&self.pm, &params.base_project, &params.donor_project)
+            .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Pure-Rust read-only inspector for boot.img, init_boot.img, and vendor_boot.img: header metadata (v0-v4/VNDRBOOT), embedded IKCONFIG flags, ramdisk CPIO summary, and DTB/FDT check.")]
+    async fn inspect_boot_kernel(
+        &self,
+        Parameters(params): Parameters<InspectBootKernelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let safe_path = self.validate_read_path(&params.image_path)?;
+        let report = inspect_boot_kernel(&safe_path).map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Pure-Rust read-only ELF32/ELF64 DT_NEEDED shared-library dependency checker; flags missing libraries, bitness mismatches (ELFCLASS32 vs ELFCLASS64), and assumed runtime libs.")]
+    async fn check_elf_deps(
+        &self,
+        Parameters(params): Parameters<CheckElfDepsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let safe_target = self.validate_read_path(&params.target_path)?;
+        let safe_dirs = match params.search_dirs {
+            Some(list) => {
+                let mut out = Vec::with_capacity(list.len());
+                for d in list {
+                    out.push(self.validate_read_path(&d)?);
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let report = check_elf_deps(&safe_target, safe_dirs.as_deref()).map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Streaming read-only parser for logcat, last_kmsg, pmsg, and dmesg files; deduplicates avc_denials, fatal_exceptions, native_crashes, linker_errors, anrs, and kernel_panics with lossy UTF-8 handling.")]
+    async fn parse_fault_log(
+        &self,
+        Parameters(params): Parameters<ParseFaultLogParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let safe_log = self.validate_read_path(&params.log_path)?;
+        let report = parse_fault_log(&safe_log, params.max_items, params.include_samples)
+            .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Pure-Rust read-only Android VINTF (checkvintf) manifest vs. compatibility matrix verifier supporting AIDL/HIDL version matching, required/optional HALs, FCM target-level divergence, and bidirectional audits.")]
+    async fn check_vintf(
+        &self,
+        Parameters(params): Parameters<CheckVintfParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut fw_man = Vec::new();
+        for p in params.framework_manifests.unwrap_or_default() {
+            fw_man.push(self.validate_read_path(&p)?);
+        }
+        let mut fw_mat = Vec::new();
+        for p in params.framework_matrices.unwrap_or_default() {
+            fw_mat.push(self.validate_read_path(&p)?);
+        }
+        let mut v_man = Vec::new();
+        for p in params.vendor_manifests.unwrap_or_default() {
+            v_man.push(self.validate_read_path(&p)?);
+        }
+        let mut v_mat = Vec::new();
+        for p in params.vendor_matrices.unwrap_or_default() {
+            v_mat.push(self.validate_read_path(&p)?);
+        }
+        let report = check_vintf_bidirectional(&fw_man, &fw_mat, &v_man, &v_mat)
+            .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&report)
+    }
+
+    #[tool(description = "Compiles Android SELinux .cil policy files into binary sepolicy and file_contexts via native static bin\\secilc.exe, writing outputs strictly inside projects/<project>/out/.")]
+    async fn compile_cil_policy(
+        &self,
+        Parameters(params): Parameters<CompileCilPolicyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let out_pol_name = params
+            .out_sepolicy_name
+            .unwrap_or_else(|| "sepolicy".to_string());
+        let out_fc_name = params
+            .out_fc_name
+            .unwrap_or_else(|| "file_contexts.compiled".to_string());
+        validate_filename(&out_pol_name).map_err(Self::to_mcp_err)?;
+        validate_filename(&out_fc_name).map_err(Self::to_mcp_err)?;
+
+        let mut safe_cils = Vec::with_capacity(params.cil_paths.len());
+        for p in &params.cil_paths {
+            safe_cils.push(self.validate_read_path(p)?);
+        }
+        let out_dir = self
+            .pm
+            .project_dir(&params.project)
+            .map_err(Self::to_mcp_err)?
+            .join("out");
+        let res = compile_cil_policy(
+            &self.bin_mgr,
+            &safe_cils,
+            &out_dir.join(out_pol_name),
+            &out_dir.join(out_fc_name),
+            params.policy_ver.unwrap_or(30),
+            params.disable_neverallow.unwrap_or(false),
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Read-only SELinux context validator invoking native static bin\\checkfc.exe (file_contexts, -s service_contexts, or -p property_contexts) against a compiled binary sepolicy.")]
+    async fn validate_selinux_contexts(
+        &self,
+        Parameters(params): Parameters<ValidateSelinuxContextsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let safe_pol = self.validate_read_path(&params.sepolicy_path)?;
+        let mut safe_ctxs = Vec::with_capacity(params.context_paths.len());
+        for p in &params.context_paths {
+            safe_ctxs.push(self.validate_read_path(p)?);
+        }
+        let mode = match params
+            .mode
+            .as_deref()
+            .unwrap_or("file_contexts")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "file_contexts" | "file" => ContextMode::FileContexts,
+            "service_contexts" | "service" => ContextMode::ServiceContexts,
+            "property_contexts" | "property" => ContextMode::PropertyContexts,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("Unknown mode '{other}' (expected file_contexts, service_contexts, or property_contexts)"),
+                    None,
+                ))
+            }
+        };
+        let res = validate_contexts(
+            &self.bin_mgr,
+            &safe_pol,
+            &safe_ctxs,
+            mode,
+            params.allow_empty.unwrap_or(false),
+        )
+        .await
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Runs native static bin\\checkpolicy.exe to compile policy.conf to binary sepolicy ('compile_bin'), export policy.conf to CIL ('export_cil'), or decompile binary sepolicy to CIL ('decompile_cil'), writing strictly inside projects/<project>/out/.")]
+    async fn run_checkpolicy(
+        &self,
+        Parameters(params): Parameters<RunCheckpolicyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        validate_filename(&params.output_name).map_err(Self::to_mcp_err)?;
+        let safe_input = self.validate_read_path(&params.input_path)?;
+        let out_path = self
+            .pm
+            .project_dir(&params.project)
+            .map_err(Self::to_mcp_err)?
+            .join("out")
+            .join(&params.output_name);
+
+        let res = match params.action.to_ascii_lowercase().as_str() {
+            "compile_bin" => {
+                compile_conf_policy(
+                    &self.bin_mgr,
+                    &safe_input,
+                    &out_path,
+                    params.policy_ver.unwrap_or(30),
+                    false,
+                )
+                .await
+                .map_err(Self::to_mcp_err)?
+            }
+            "export_cil" => {
+                compile_conf_policy(
+                    &self.bin_mgr,
+                    &safe_input,
+                    &out_path,
+                    params.policy_ver.unwrap_or(30),
+                    true,
+                )
+                .await
+                .map_err(Self::to_mcp_err)?
+            }
+            "decompile_cil" => decompile_policy_to_cil(&self.bin_mgr, &safe_input, &out_path)
+                .await
+                .map_err(Self::to_mcp_err)?,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("Unknown checkpolicy action '{other}' (expected compile_bin, export_cil, or decompile_cil)"),
+                    None,
+                ))
+            }
+        };
+        Self::json_ok(&res)
+    }
+
+    #[tool(description = "Native Rust TWRP .ext4.win / split .ext4.win000.. importer: verifies optional .sha2 digests, streams regular files into projects/<project>/work/twrp_import/<partition>/, and captures symlinks, UID/GID/mode, and PAX SELinux xattrs into virtualized metadata without Admin rights (refuses data* partitions).")]
+    async fn import_twrp_backup(
+        &self,
+        Parameters(params): Parameters<ImportTwrpBackupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+        let safe_backup = self.validate_read_path(&params.backup_dir)?;
+        let out_dir = self
+            .pm
+            .project_dir(&params.project)
+            .map_err(Self::to_mcp_err)?
+            .join("work/twrp_import");
+        let opts = TwrpImportOptions {
+            verify_sha2: params.verify_sha2.unwrap_or(true),
+            strip_partition_prefix: params.strip_partition_prefix.unwrap_or(false),
+        };
+        let part = params.partition.clone();
+        let summary = tokio::task::spawn_blocking(move || {
+            import_twrp_partition(&safe_backup, &part, &out_dir, opts)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("Join error: {e}"), None))?
+        .map_err(Self::to_mcp_err)?;
+        Self::json_ok(&summary)
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for TsuMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
+        let mut impl_info = Implementation::new("tsu-android-kitchen", env!("CARGO_PKG_VERSION"));
+        impl_info.title = Some("TSU Android Kitchen MCP".to_string());
+        impl_info.description = Some(
+            "Safe native Rust MCP server for inspecting, validating, diffing, and repacking Android firmware images."
+                .to_string(),
+        );
+        info.server_info = impl_info;
+        let backup_note = resolve_backup_root()
+            .map(|b| format!(" (read-only access to {})", b.display()))
+            .unwrap_or_else(|| " (optional read-only backup root via TSU_BACKUP_ROOT)".to_string());
+        info.instructions = Some(format!(
+            "All operations are strictly sandboxed to {}{backup_note}. No fastboot, adb, or shell execution tools exist.",
+            self.pm.projects_root().display()
+        ));
+        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // STRICT STDIO RULE: all diagnostics strictly to stderr.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
+        .init();
+
+    tracing::info!("Starting tsu-mcp stdio server");
+    let server = TsuMcpServer::new();
+    let service = server.serve(stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
