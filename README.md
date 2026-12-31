@@ -12,6 +12,16 @@ Clean-room, native Windows 11 Android ROM kitchen & MCP server built in **Rust +
 - **v1.1.0 Desktop GUI Upgrade:** Interactive horizontal **`super.img` Slot A/B & group layout bar chart** (byte/MiB hover tooltips, click-to-select), **Side-by-Side Diff Viewer** (`build.prop`, VINTF `manifest.xml`, `file_contexts`, `plat_sepolicy.cil`), **Interactive SELinux Rule Builder** (`checkfc` / `checkpolicy` with copyable `.cil` & `file_contexts` fix previews), and a collapsible live **MCP Activity & Audit Log Drawer** (bounded 200-entry `O_APPEND` JSONL feed).
 - **32 Sandboxed MCP Tools (`tsu-mcp.exe`):** Official `rmcp` v3 stdio server for AI-assisted ROM auditing, diffing, SELinux/VINTF checks, F2FS inspection/repack, and safe repacking — every call logged to the live audit drawer.
 
+## Screenshots
+
+| Projects & Source (`v1.1.0`) | Super (Dynamic) Layout Map |
+| :---: | :---: |
+| ![Projects & Source overview](docs/screenshots/projects-overview.png) | ![Interactive super.img Slot A/B and group layout map](docs/screenshots/super-layout-map.png) |
+
+| Visual Tree — `super.img` Map | Visual Tree — Boot / Kernel `IKCONFIG` |
+| :---: | :---: |
+| ![Visual Tree super.img partition breakdown](docs/screenshots/visual-tree-super.png) | ![Visual Tree ANDROID! v4 header and IKCONFIG kernel flags](docs/screenshots/visual-tree-boot-ikconfig.png) |
+
 ## Quick Start (Portable Release ZIP)
 
 1. Download and extract **`TSU-Android-Kitchen-v1.1.0-win64.zip`** anywhere on Windows 11 (no hardcoded drive letters required):
