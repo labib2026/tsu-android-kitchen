@@ -31,6 +31,7 @@ pub enum ImageKind {
     OtaZip,
     AvbVbmeta,
     AndroidBoot,
+    AndroidDtbo,
     Erofs,
     Ext4,
     F2fs,
@@ -60,6 +61,8 @@ pub struct ImageInspection {
     pub inner_kind: Option<ImageKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f2fs_info: Option<crate::f2fs::F2fsSuperblockInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_info: Option<crate::boot_repack::BootInspectSummary>,
     pub details: String,
 }
 
@@ -162,6 +165,7 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
     }
     let mut file = File::open(path)?;
     let size_bytes = file.metadata()?.len();
+    let display_path = PathBuf::from(crate::project_manager::clean_display_path(path));
 
     let mut head = [0u8; 32];
     let n_head = file.read(&mut head)?;
@@ -212,86 +216,111 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                     _ => (None, None, String::new()),
                 };
             return Ok(ImageInspection {
-                path: path.to_path_buf(),
+                path: display_path,
                 size_bytes,
                 kind: ImageKind::AndroidSparse,
                 magic_hex: "3AFF26ED".to_string(),
                 sparse_info,
                 inner_kind,
                 f2fs_info,
+                boot_info: None,
                 details: format!("Android sparse image (magic 0xED26FF3A){inner_note}"),
             });
         }
         if m32 == LZ4_FRAME_MAGIC {
             return Ok(ImageInspection {
-                path: path.to_path_buf(),
+                path: display_path,
                 size_bytes,
                 kind: ImageKind::Lz4Image,
                 magic_hex: "04224D18".to_string(),
                 sparse_info: None,
                 inner_kind: None,
                 f2fs_info: None,
+                boot_info: None,
                 details: "LZ4 frame compressed image (magic 04 22 4D 18)".to_string(),
             });
         }
         if &head[0..4] == b"CrAU" {
             return Ok(ImageInspection {
-                path: path.to_path_buf(),
+                path: display_path,
                 size_bytes,
                 kind: ImageKind::OtaPayload,
                 magic_hex,
                 sparse_info: None,
                 inner_kind: None,
                 f2fs_info: None,
+                boot_info: None,
                 details: "Android OTA payload.bin (magic CrAU)".to_string(),
             });
         }
         if &head[0..4] == b"PK\x03\x04" {
             return Ok(ImageInspection {
-                path: path.to_path_buf(),
+                path: display_path,
                 size_bytes,
                 kind: ImageKind::OtaZip,
                 magic_hex,
                 sparse_info: None,
                 inner_kind: None,
                 f2fs_info: None,
+                boot_info: None,
                 details: "ZIP archive / OTA package (magic PK..)".to_string(),
             });
         }
         if &head[0..4] == b"AVB0" {
             return Ok(ImageInspection {
-                path: path.to_path_buf(),
+                path: display_path,
                 size_bytes,
                 kind: ImageKind::AvbVbmeta,
                 magic_hex,
                 sparse_info: None,
                 inner_kind: None,
                 f2fs_info: None,
+                boot_info: None,
                 details: "Android Verified Boot vbmeta image (magic AVB0)".to_string(),
+            });
+        }
+        if u32::from_be_bytes([head[0], head[1], head[2], head[3]])
+            == crate::boot_repack::DTBO_TABLE_MAGIC_BE
+        {
+            let boot_info = crate::boot_repack::inspect_boot_summary(path).ok().flatten();
+            return Ok(ImageInspection {
+                path: display_path,
+                size_bytes,
+                kind: ImageKind::AndroidDtbo,
+                magic_hex,
+                sparse_info: None,
+                inner_kind: None,
+                f2fs_info: None,
+                boot_info,
+                details: "Android DTBO table image (magic 0xD7B7AB1E)".to_string(),
             });
         }
     }
     if n_head >= 8 && &head[0..8] == b"ANDROID!" {
+        let boot_info = crate::boot_repack::inspect_boot_summary(path).ok().flatten();
         return Ok(ImageInspection {
-            path: path.to_path_buf(),
+            path: display_path,
             size_bytes,
             kind: ImageKind::AndroidBoot,
             magic_hex,
             sparse_info: None,
             inner_kind: None,
             f2fs_info: None,
+            boot_info,
             details: "Android boot/init_boot image (magic ANDROID!)".to_string(),
         });
     }
     if n_head >= 8 && &head[0..8] == b"VNDRBOOT" {
+        let boot_info = crate::boot_repack::inspect_boot_summary(path).ok().flatten();
         return Ok(ImageInspection {
-            path: path.to_path_buf(),
+            path: display_path,
             size_bytes,
             kind: ImageKind::AndroidBoot,
             magic_hex,
             sparse_info: None,
             inner_kind: None,
             f2fs_info: None,
+            boot_info,
             details: "Android vendor_boot image (magic VNDRBOOT)".to_string(),
         });
     }
@@ -311,13 +340,14 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                 "TAR / Samsung Odin firmware archive"
             };
             return Ok(ImageInspection {
-                path: path.to_path_buf(),
+                path: display_path,
                 size_bytes,
                 kind: ImageKind::SamsungTar,
                 magic_hex: hex::encode_upper(&tar_hdr[257..262]),
                 sparse_info: None,
                 inner_kind: None,
                 f2fs_info: None,
+                boot_info: None,
                 details: details.to_string(),
             });
         }
@@ -332,13 +362,14 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
             let m = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
             if m == EROFS_SUPER_MAGIC_V1 {
                 return Ok(ImageInspection {
-                    path: path.to_path_buf(),
+                    path: display_path,
                     size_bytes,
                     kind: ImageKind::Erofs,
                     magic_hex: "E2E1F5E0".to_string(),
                     sparse_info: None,
                     inner_kind: None,
                     f2fs_info: None,
+                    boot_info: None,
                     details: "EROFS filesystem image (offset 0x400 magic 0xE0F5E1E2)".to_string(),
                 });
             }
@@ -360,13 +391,14 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                     "F2FS filesystem image (offset 0x400 magic 0xF2F52010)".to_string()
                 };
                 return Ok(ImageInspection {
-                    path: path.to_path_buf(),
+                    path: display_path,
                     size_bytes,
                     kind: ImageKind::F2fs,
                     magic_hex: "1020F5F2".to_string(),
                     sparse_info: None,
                     inner_kind: None,
                     f2fs_info,
+                    boot_info: None,
                     details,
                 });
             }
@@ -375,13 +407,14 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
             let ext_magic = u16::from_le_bytes([sb[56], sb[57]]);
             if ext_magic == EXT4_SUPER_MAGIC {
                 return Ok(ImageInspection {
-                    path: path.to_path_buf(),
+                    path: display_path,
                     size_bytes,
                     kind: ImageKind::Ext4,
                     magic_hex: "53EF".to_string(),
                     sparse_info: None,
                     inner_kind: None,
                     f2fs_info: None,
+                    boot_info: None,
                     details: "EXT4 filesystem image (offset 0x438 magic 0xEF53)".to_string(),
                 });
             }
@@ -396,13 +429,14 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
             let m = u32::from_le_bytes(lp);
             if m == LP_METADATA_GEOMETRY_MAGIC {
                 return Ok(ImageInspection {
-                    path: path.to_path_buf(),
+                    path: display_path,
                     size_bytes,
                     kind: ImageKind::DynamicSuper,
                     magic_hex: "67446C61".to_string(),
                     sparse_info: None,
                     inner_kind: None,
                     f2fs_info: None,
+                    boot_info: None,
                     details: "Android dynamic super.img (LP geometry magic at 0x1000)".to_string(),
                 });
             }
@@ -410,13 +444,14 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
     }
 
     Ok(ImageInspection {
-        path: path.to_path_buf(),
+        path: display_path,
         size_bytes,
         kind: ImageKind::RawUnknown,
         magic_hex,
         sparse_info: None,
         inner_kind: None,
         f2fs_info: None,
+        boot_info: None,
         details: "Raw or unrecognized binary image".to_string(),
     })
 }

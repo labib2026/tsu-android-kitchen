@@ -2,6 +2,7 @@ pub mod apk_lab;
 pub mod bin_manager;
 pub mod boot_inspector;
 pub mod boot_lab;
+pub mod boot_repack;
 pub mod diff_engine;
 pub mod elf_deps;
 pub mod error;

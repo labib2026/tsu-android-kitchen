@@ -977,7 +977,7 @@ pub fn inspect_boot_kernel(path: &Path) -> TsuResult<BootKernelReport> {
     };
 
     Ok(BootKernelReport {
-        image_path: path.display().to_string(),
+        image_path: crate::project_manager::clean_display_path(path),
         image_size_bytes,
         header,
         ikconfig,

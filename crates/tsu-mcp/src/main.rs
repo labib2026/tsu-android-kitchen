@@ -17,6 +17,11 @@ use tsu_core::apk_lab::{
 use tsu_core::bin_manager::BinManager;
 use tsu_core::boot_inspector::inspect_boot_kernel;
 use tsu_core::boot_lab::{inspect_vbmeta, unpack_boot};
+use tsu_core::boot_repack::{
+    extract_dtb_from_image, inject_boot_rc_script, preview_or_patch_boot_fstab,
+    repack_boot_image_v2, unpack_boot_image_v2, AvbRepackMode, BootRepackOptions,
+    FstabPatchOptions, RamdiskCodec,
+};
 use tsu_core::diff_engine::diff_trees;
 use tsu_core::elf_deps::check_elf_deps;
 use tsu_core::f2fs::{repack_f2fs_partition, F2fsRepackOptions};
@@ -401,6 +406,78 @@ struct ImportTwrpBackupParams {
     verify_sha2: Option<bool>,
     #[schemars(description = "Strip redundant leading '<partition>/' path prefix when extracting (default: false)")]
     strip_partition_prefix: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UnpackBootV2Params {
+    #[schemars(description = "Project slug under the configured projects directory")]
+    project: String,
+    #[schemars(description = "Absolute path inside projects/ or TSU_BACKUP_ROOT, or filename in project work/images/ or stock/")]
+    image_path: String,
+    #[schemars(description = "Optional workspace subfolder name under projects/<project>/work/boot/ (defaults to image stem)")]
+    work_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RepackBootV2Params {
+    #[schemars(description = "Project slug under the configured projects directory")]
+    project: String,
+    #[schemars(description = "Unpacked boot workspace name under projects/<project>/work/boot/")]
+    work_name: String,
+    #[schemars(description = "Optional new output filename under projects/<project>/out/ (never overwrites stock/)")]
+    output_filename: Option<String>,
+    #[schemars(description = "Optional kernel cmdline override")]
+    cmdline_override: Option<String>,
+    #[schemars(description = "Optional ramdisk codec override: gzip, lz4_legacy, lz4_frame, xz, zstd, bzip2, or raw_cpio")]
+    codec_override: Option<String>,
+    #[schemars(description = "AVB footer handling: 'strip' (default, unlocked bootloader) or 'preserve' (only when size-compatible)")]
+    avb_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BootFstabParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Unpacked boot workspace name under projects/<project>/work/boot/")]
+    work_name: String,
+    #[schemars(description = "Relative path to fstab.* inside the unpacked boot workspace (e.g. ramdisk/system/etc/fstab.qcom)")]
+    fstab_rel_path: String,
+    #[schemars(description = "Strip fileencryption/forceencrypt/encryptable flags (default: false)")]
+    strip_fileencryption: Option<bool>,
+    #[schemars(description = "Strip metadata_encryption/keydirectory flags (default: false)")]
+    strip_metadata_encryption: Option<bool>,
+    #[schemars(description = "Strip avb/avb=/avb_keys= flags (default: false)")]
+    strip_avb: Option<bool>,
+    #[schemars(description = "Strip verify/dm-verity flags (default: false)")]
+    strip_dm_verity: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InjectBootRcParams {
+    #[schemars(description = "Project slug")]
+    project: String,
+    #[schemars(description = "Unpacked boot workspace name under projects/<project>/work/boot/")]
+    work_name: String,
+    #[schemars(description = "Target init subdir inside ramdisk (e.g. 'system/etc/init', 'first_stage_ramdisk', or '' for root)")]
+    target_subdir: String,
+    #[schemars(description = "Filename ending in .rc (e.g. init.tsu_custom.rc)")]
+    filename: String,
+    #[schemars(description = "Script text content (automatically normalized to Unix LF)")]
+    content: String,
+    #[schemars(description = "Octal POSIX mode string (default: '0644'; e.g. '0644' or '0750')")]
+    mode_octal: Option<String>,
+    #[schemars(description = "Optional vendor_boot v4 fragment folder name (omit for standard ramdisk/)")]
+    fragment_folder: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExtractDtbParams {
+    #[schemars(description = "Project slug under the configured projects directory (extracts under work/boot/)")]
+    project: String,
+    #[schemars(description = "Absolute path to boot.img, vendor_boot.img, or dtbo.img inside projects/ or TSU_BACKUP_ROOT")]
+    image_path: String,
+    #[schemars(description = "Optional subfolder name under projects/<project>/work/boot/ (default: 'extracted_dtb')")]
+    output_subdir: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1547,6 +1624,202 @@ impl TsuMcpServer {
         }
         .await;
         self.record_audit("import_twrp_backup", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Pure-Rust unpacker for boot.img (v0-v4), init_boot.img, vendor_boot.img (v3-v4 fragments + bootconfig), and dtbo.img into projects/<project>/work/boot/<work_name>/ with Windows-safe ramdisk_manifest.json.")]
+    async fn tsu_unpack_boot(
+        &self,
+        Parameters(params): Parameters<UnpackBootV2Params>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}:{}", params.project, params.image_path);
+        let res = (|| {
+            validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+            let safe_img = if Path::new(&params.image_path).is_absolute() {
+                self.validate_read_path(&params.image_path)?
+            } else {
+                validate_filename(&params.image_path).map_err(Self::to_mcp_err)?;
+                let dir = self.pm.project_dir(&params.project).map_err(Self::to_mcp_err)?;
+                let w = dir.join("work/images").join(&params.image_path);
+                if w.is_file() {
+                    w
+                } else {
+                    dir.join("stock").join(&params.image_path)
+                }
+            };
+            let out = unpack_boot_image_v2(
+                &self.bin_mgr,
+                &self.pm,
+                &params.project,
+                &safe_img,
+                params.work_name.as_deref(),
+            )
+            .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_unpack_boot", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Repacks an unpacked boot/init_boot/vendor_boot workspace into a NEW image under projects/<project>/out/ (never overwrites stock/), preserving CPIO POSIX metadata, v4 fragments, GKI signature_size, and explicit AVBf handling.")]
+    async fn tsu_repack_boot(
+        &self,
+        Parameters(params): Parameters<RepackBootV2Params>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}/out/{}", params.project, params.output_filename.as_deref().unwrap_or(&params.work_name));
+        let res = (|| {
+            validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+            validate_filename(&params.work_name).map_err(Self::to_mcp_err)?;
+            let codec_override = match params.codec_override.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+                None => None,
+                Some(ref s) if s.is_empty() => None,
+                Some(ref s) => Some(match s.as_str() {
+                    "gzip" => RamdiskCodec::Gzip,
+                    "lz4_legacy" => RamdiskCodec::Lz4Legacy,
+                    "lz4_frame" => RamdiskCodec::Lz4Frame,
+                    "xz" => RamdiskCodec::Xz,
+                    "zstd" => RamdiskCodec::Zstd,
+                    "bzip2" => RamdiskCodec::Bzip2,
+                    "raw_cpio" | "raw" => RamdiskCodec::RawCpio,
+                    other => {
+                        return Err(McpError::invalid_params(
+                            format!("Unknown codec_override '{other}'"),
+                            None,
+                        ));
+                    }
+                }),
+            };
+            let avb_mode = match params.avb_mode.as_deref().unwrap_or("strip").to_ascii_lowercase().as_str() {
+                "strip" => AvbRepackMode::Strip,
+                "preserve" => AvbRepackMode::Preserve,
+                other => {
+                    return Err(McpError::invalid_params(
+                        format!("Unknown avb_mode '{other}' (expected 'strip' or 'preserve')"),
+                        None,
+                    ));
+                }
+            };
+            let opts = BootRepackOptions {
+                output_filename: params.output_filename,
+                cmdline_override: params.cmdline_override,
+                codec_override,
+                avb_mode,
+            };
+            let out = repack_boot_image_v2(
+                &self.bin_mgr,
+                &self.pm,
+                &params.project,
+                &params.work_name,
+                &opts,
+            )
+            .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_repack_boot", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Read-only preview of fstab.* flag stripping (fileencryption, metadata_encryption, avb, dm-verity) inside an unpacked boot ramdisk, returning a side-by-side diff and warnings.")]
+    async fn tsu_preview_boot_fstab(
+        &self,
+        Parameters(params): Parameters<BootFstabParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}/{}/{}", params.project, params.work_name, params.fstab_rel_path);
+        let res = (|| {
+            let opts = FstabPatchOptions {
+                strip_fileencryption: params.strip_fileencryption.unwrap_or(false),
+                strip_metadata_encryption: params.strip_metadata_encryption.unwrap_or(false),
+                strip_avb: params.strip_avb.unwrap_or(false),
+                strip_dm_verity: params.strip_dm_verity.unwrap_or(false),
+            };
+            let out = preview_or_patch_boot_fstab(
+                &self.pm,
+                &params.project,
+                &params.work_name,
+                &params.fstab_rel_path,
+                &opts,
+                true,
+            )
+            .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_preview_boot_fstab", "read", target, true, &res);
+        res
+    }
+
+    #[tool(description = "Applies fstab.* encryption/AVB/dm-verity flag stripping inside an unpacked boot ramdisk workspace, preserving tabs/comments and returning the applied side-by-side diff.")]
+    async fn tsu_patch_boot_fstab(
+        &self,
+        Parameters(params): Parameters<BootFstabParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}/{}/{}", params.project, params.work_name, params.fstab_rel_path);
+        let res = (|| {
+            let opts = FstabPatchOptions {
+                strip_fileencryption: params.strip_fileencryption.unwrap_or(false),
+                strip_metadata_encryption: params.strip_metadata_encryption.unwrap_or(false),
+                strip_avb: params.strip_avb.unwrap_or(false),
+                strip_dm_verity: params.strip_dm_verity.unwrap_or(false),
+            };
+            let out = preview_or_patch_boot_fstab(
+                &self.pm,
+                &params.project,
+                &params.work_name,
+                &params.fstab_rel_path,
+                &opts,
+                false,
+            )
+            .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_patch_boot_fstab", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Injects an LF-normalized custom .rc script into an unpacked boot/vendor_boot ramdisk and registers POSIX mode/uid/gid in ramdisk_manifest.json.")]
+    async fn tsu_inject_boot_rc(
+        &self,
+        Parameters(params): Parameters<InjectBootRcParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}/{}/{}/{}", params.project, params.work_name, params.target_subdir, params.filename);
+        let res = (|| {
+            let out = inject_boot_rc_script(
+                &self.pm,
+                &params.project,
+                &params.work_name,
+                &params.target_subdir,
+                &params.filename,
+                &params.content,
+                params.mode_octal.as_deref().unwrap_or("0644"),
+                params.fragment_folder.as_deref(),
+            )
+            .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_inject_boot_rc", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Splits concatenated FDT (0xD00DFEED) blobs and Android DTBO (0xD7B7AB1E) tables from boot.img, vendor_boot.img, or dtbo.img into projects/<project>/work/boot/<output_subdir>/ with dtb_manifest.json.")]
+    async fn tsu_extract_dtb(
+        &self,
+        Parameters(params): Parameters<ExtractDtbParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}:{}", params.project, params.image_path);
+        let res = (|| {
+            validate_slug(&params.project).map_err(Self::to_mcp_err)?;
+            let safe_img = self.validate_read_path(&params.image_path)?;
+            let sub = params.output_subdir.unwrap_or_else(|| "extracted_dtb".to_string());
+            validate_filename(&sub).map_err(Self::to_mcp_err)?;
+            let out_dir = self
+                .pm
+                .project_dir(&params.project)
+                .map_err(Self::to_mcp_err)?
+                .join("work/boot")
+                .join(sub);
+            let out = extract_dtb_from_image(&safe_img, &out_dir).map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_extract_dtb", "patched", target, false, &res);
         res
     }
 }

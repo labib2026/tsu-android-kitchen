@@ -207,6 +207,19 @@ fn strip_verbatim(s: &str) -> &str {
     s.strip_prefix(r"\\?\").unwrap_or(s)
 }
 
+/// Strips Windows extended-length prefixes (`\\?\` / `\\?\UNC\`) for clean JSON/UI display paths
+/// without mutating internal filesystem I/O paths.
+pub fn clean_display_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
 pub fn is_protected_backup_path(path: &Path) -> bool {
     let norm = strip_verbatim(&normalize_lexical(path).to_string_lossy()).to_ascii_lowercase();
     if let Some(backup_root) = resolve_backup_root() {
@@ -585,6 +598,22 @@ mod tests {
         assert_eq!(
             resolve_backup_root_from(custom_bk.to_str(), Some(&missing)),
             Some(custom_bk)
+        );
+    }
+
+    #[test]
+    fn clean_display_path_strips_windows_extended_prefix() {
+        assert_eq!(
+            clean_display_path(Path::new(r"\\?\E:\ROM-Backups\boot.img")),
+            r"E:\ROM-Backups\boot.img"
+        );
+        assert_eq!(
+            clean_display_path(Path::new(r"\\?\UNC\server\share\boot.img")),
+            r"\\server\share\boot.img"
+        );
+        assert_eq!(
+            clean_display_path(Path::new(r"D:\my-own-android_kitchen\out\boot.img")),
+            r"D:\my-own-android_kitchen\out\boot.img"
         );
     }
 }

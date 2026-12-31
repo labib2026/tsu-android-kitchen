@@ -223,62 +223,148 @@ pub fn diff_text_side_by_side(
         Add(usize),
     }
 
-    let ops: Vec<Op> = if left_lines.len().saturating_mul(right_lines.len()) <= 400_000 {
-        let n = left_lines.len();
-        let m = right_lines.len();
-        let mut dp = vec![0u32; (n + 1) * (m + 1)];
-        let stride = m + 1;
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i * stride + j] = if left_lines[i] == right_lines[j] {
-                    dp[(i + 1) * stride + (j + 1)] + 1
+    // 1. Trim identical leading/trailing lines in O(N)
+    let mut prefix = 0usize;
+    while prefix < left_lines.len()
+        && prefix < right_lines.len()
+        && left_lines[prefix] == right_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < left_lines.len()
+        && prefix + suffix < right_lines.len()
+        && left_lines[left_lines.len() - 1 - suffix]
+            == right_lines[right_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a = &left_lines[prefix..left_lines.len() - suffix];
+    let b = &right_lines[prefix..right_lines.len() - suffix];
+
+    let mut ops = Vec::with_capacity(left_lines.len().max(right_lines.len()) + 16);
+    for i in 0..prefix {
+        ops.push(Op::Equal(i, i));
+    }
+
+    if !a.is_empty() || !b.is_empty() {
+        let n = a.len();
+        let m = b.len();
+        // Pure-Rust Myers O((N+M)D) shortest-edit-script diff (bounded to 4096 edit distance
+        // so large 10k+ line .cil files align accurately in milliseconds with bounded RAM).
+        const MAX_MYERS_D: usize = 4096;
+        let max_d = (n + m).min(MAX_MYERS_D);
+        let mut v = vec![0isize; 2 * max_d + 1];
+        let mut trace: Vec<Vec<isize>> = Vec::new();
+        let mut found_d: Option<usize> = None;
+
+        'myers: for d in 0..=max_d {
+            // Snapshot only the active [-d..=d] window before mutating at step d
+            trace.push(v[max_d - d..=max_d + d].to_vec());
+            let d_isize = d as isize;
+            let mut k = -d_isize;
+            while k <= d_isize {
+                let idx = (k + max_d as isize) as usize;
+                let mut x = if k == -d_isize
+                    || (k != d_isize && v[idx - 1] < v[idx + 1])
+                {
+                    v[idx + 1]
                 } else {
-                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                    v[idx - 1] + 1
                 };
-            }
-        }
-        let mut out = Vec::with_capacity(n + m);
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < n && j < m {
-            if left_lines[i] == right_lines[j] {
-                out.push(Op::Equal(i, j));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-                out.push(Op::Remove(i));
-                i += 1;
-            } else {
-                out.push(Op::Add(j));
-                j += 1;
-            }
-        }
-        while i < n {
-            out.push(Op::Remove(i));
-            i += 1;
-        }
-        while j < m {
-            out.push(Op::Add(j));
-            j += 1;
-        }
-        out
-    } else {
-        // Large-file fast linear pairing fallback
-        let max_len = left_lines.len().max(right_lines.len());
-        let mut out = Vec::with_capacity(max_len);
-        for idx in 0..max_len {
-            match (left_lines.get(idx), right_lines.get(idx)) {
-                (Some(l), Some(r)) if l == r => out.push(Op::Equal(idx, idx)),
-                (Some(_), Some(_)) => {
-                    out.push(Op::Remove(idx));
-                    out.push(Op::Add(idx));
+                let mut y = x - k;
+                while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                    x += 1;
+                    y += 1;
                 }
-                (Some(_), None) => out.push(Op::Remove(idx)),
-                (None, Some(_)) => out.push(Op::Add(idx)),
-                (None, None) => {}
+                v[idx] = x;
+                if x as usize >= n && y as usize >= m {
+                    found_d = Some(d);
+                    break 'myers;
+                }
+                k += 2;
             }
         }
-        out
-    };
+
+        if let Some(final_d) = found_d {
+            let mut mid_ops = Vec::new();
+            let mut x = n as isize;
+            let mut y = m as isize;
+
+            for d in (1..=final_d).rev() {
+                let prev = &trace[d];
+                let d_isize = d as isize;
+                let get_prev = |diag: isize| -> isize { prev[(diag + d_isize) as usize] };
+                let k = x - y;
+                let prev_k = if k == -d_isize
+                    || (k != d_isize && get_prev(k - 1) < get_prev(k + 1))
+                {
+                    k + 1
+                } else {
+                    k - 1
+                };
+                let prev_x = get_prev(prev_k);
+                let prev_y = prev_x - prev_k;
+
+                while x > prev_x && y > prev_y {
+                    x -= 1;
+                    y -= 1;
+                    mid_ops.push(Op::Equal(prefix + x as usize, prefix + y as usize));
+                }
+                if x == prev_x {
+                    y -= 1;
+                    mid_ops.push(Op::Add(prefix + y as usize));
+                } else {
+                    x -= 1;
+                    mid_ops.push(Op::Remove(prefix + x as usize));
+                }
+            }
+            while x > 0 && y > 0 {
+                x -= 1;
+                y -= 1;
+                mid_ops.push(Op::Equal(prefix + x as usize, prefix + y as usize));
+            }
+            mid_ops.reverse();
+            ops.extend(mid_ops);
+        } else {
+            // Unrelated huge file (>4096 edit distance): patience-style unique-line anchor split
+            let mut b_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+            for (j, line) in b.iter().enumerate() {
+                let e = b_counts.entry(*line).or_insert((0, j));
+                e.0 += 1;
+            }
+            let mut a_pos = 0usize;
+            let mut b_pos = 0usize;
+            for (i, line) in a.iter().enumerate() {
+                if let Some(&(cnt, j)) = b_counts.get(*line) {
+                    if cnt == 1 && j >= b_pos {
+                        for ri in a_pos..i {
+                            ops.push(Op::Remove(prefix + ri));
+                        }
+                        for rj in b_pos..j {
+                            ops.push(Op::Add(prefix + rj));
+                        }
+                        ops.push(Op::Equal(prefix + i, prefix + j));
+                        a_pos = i + 1;
+                        b_pos = j + 1;
+                    }
+                }
+            }
+            for ri in a_pos..n {
+                ops.push(Op::Remove(prefix + ri));
+            }
+            for rj in b_pos..m {
+                ops.push(Op::Add(prefix + rj));
+            }
+        }
+    }
+
+    for s in 0..suffix {
+        let li = left_lines.len() - suffix + s;
+        let ri = right_lines.len() - suffix + s;
+        ops.push(Op::Equal(li, ri));
+    }
 
     let mut rows = Vec::new();
     let mut added_lines = 0usize;
@@ -433,5 +519,26 @@ mod tests {
         assert!(res.modified_lines >= 1 || (res.added_lines >= 1 && res.removed_lines >= 1));
         assert!(res.rows.iter().any(|r| r.left_text.as_deref() == Some("ro.a=1") && r.status == "unchanged"));
         assert!(res.rows.iter().any(|r| r.right_text.as_deref() == Some("ro.d=added")));
+    }
+
+    #[test]
+    fn large_cil_diff_over_1000_lines_stays_aligned_after_early_insertion() {
+        let mut left = String::new();
+        let mut right = String::new();
+        for i in 0..1050 {
+            if i == 10 {
+                right.push_str("(allow custom_vendor_t custom_file_t (file (read open getattr)))\n");
+                right.push_str("(type custom_file_t)\n");
+            }
+            let line = format!("(allow domain_{i} type_{i} (file (read getattr)))\n");
+            left.push_str(&line);
+            right.push_str(&line);
+        }
+        let res = diff_text_side_by_side("stock.cil", "port.cil", &left, &right, 2000);
+        // Must detect exact 2 added lines and 1050 unchanged lines (NOT 1040 modified lines!)
+        assert_eq!(res.added_lines, 2, "expected 2 added lines, got: added={} modified={} removed={} unchanged={}", res.added_lines, res.modified_lines, res.removed_lines, res.unchanged_lines);
+        assert_eq!(res.modified_lines, 0);
+        assert_eq!(res.removed_lines, 0);
+        assert_eq!(res.unchanged_lines, 1050);
     }
 }

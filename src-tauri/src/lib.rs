@@ -22,6 +22,17 @@ use tsu_core::boot_lab::{
     patch_vbmeta_named_copy, repack_boot, unpack_boot, BootUnpackResult, FstabRow,
     FstabToggleEdit, VbmetaInfo,
 };
+use tsu_core::boot_repack::{
+    extract_dtb_from_image as core_extract_dtb_from_image,
+    inject_boot_rc_script as core_inject_boot_rc_script,
+    inspect_boot_summary as core_inspect_boot_summary,
+    list_unpacked_boot_workspaces as core_list_unpacked_boot_workspaces,
+    preview_or_patch_boot_fstab as core_preview_or_patch_boot_fstab,
+    repack_boot_image_v2 as core_repack_boot_image_v2,
+    unpack_boot_image_v2 as core_unpack_boot_image_v2, BootInspectSummary, BootRepackOptions,
+    BootRepackV2Result, BootUnpackV2Result, DtbExtractResult, FstabPatchOptions, FstabPatchResult,
+    RamdiskManifest, RcInjectResult,
+};
 use tsu_core::diff_engine::{diff_text_side_by_side, diff_trees, PartitionDiff, SideBySideDiffResult};
 use tsu_core::elf_deps::{check_elf_deps as core_check_elf_deps, ElfDepsReport};
 use tsu_core::f2fs::{
@@ -544,7 +555,7 @@ fn list_boot_images(state: State<'_, AppState>, slug: String) -> Result<Vec<Boot
             }
             let name = entry.file_name().to_string_lossy().to_string();
             let lower = name.to_ascii_lowercase();
-            if lower.contains("boot") || lower.contains("vbmeta") {
+            if lower.contains("boot") || lower.contains("vbmeta") || lower.contains("dtbo") {
                 let kind = inspect_image(&p)
                     .map(|i| format!("{:?}", i.kind))
                     .unwrap_or_else(|_| "Unknown".to_string());
@@ -1671,6 +1682,204 @@ async fn compile_cil_policy_cmd(
 }
 
 #[tauri::command]
+fn inspect_boot_summary_cmd(image_path: String) -> Result<Option<BootInspectSummary>, String> {
+    core_inspect_boot_summary(Path::new(&image_path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_unpacked_boot_workspaces_cmd(
+    state: State<'_, AppState>,
+    slug: String,
+) -> Result<Vec<BootUnpackV2Result>, String> {
+    core_list_unpacked_boot_workspaces(&state.pm, &slug).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn unpack_boot_v2_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    image_path: String,
+    work_name: Option<String>,
+) -> Result<BootUnpackV2Result, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    let p = if Path::new(&image_path).is_absolute() {
+        Path::new(&image_path).to_path_buf()
+    } else {
+        validate_filename(&image_path).map_err(|e| e.to_string())?;
+        let dir = state.pm.project_dir(&slug).map_err(|e| e.to_string())?;
+        let w = dir.join("work/images").join(&image_path);
+        if w.is_file() { w } else { dir.join("stock").join(&image_path) }
+    };
+    let res = core_unpack_boot_image_v2(
+        &state.bin_mgr,
+        &state.pm,
+        &slug,
+        &p,
+        work_name.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Unpacked {:?} v{} -> {} ({} ramdisk entries, {} DTBs)",
+            res.header.image_type,
+            res.header.header_version,
+            res.work_dir,
+            res.ramdisk_entry_count,
+            res.dtb_count
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn repack_boot_v2_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    work_name: String,
+    options: BootRepackOptions,
+) -> Result<BootRepackV2Result, String> {
+    let res = core_repack_boot_image_v2(&state.bin_mgr, &state.pm, &slug, &work_name, &options)
+        .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Repacked {:?} v{} -> {} ({} B, AVB={:?})",
+            res.image_type,
+            res.header_version,
+            res.output_image,
+            res.output_size_bytes,
+            res.avb_mode_applied
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn extract_dtb_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    image_path: String,
+    output_subdir: Option<String>,
+) -> Result<DtbExtractResult, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    let sub = output_subdir.unwrap_or_else(|| "extracted_dtb".to_string());
+    validate_filename(&sub).map_err(|e| e.to_string())?;
+    let dir = state.pm.project_dir(&slug).map_err(|e| e.to_string())?;
+    let p = if Path::new(&image_path).is_absolute() {
+        Path::new(&image_path).to_path_buf()
+    } else {
+        validate_filename(&image_path).map_err(|e| e.to_string())?;
+        let w = dir.join("work/images").join(&image_path);
+        if w.is_file() { w } else { dir.join("stock").join(&image_path) }
+    };
+    let out_dir = dir.join("work/boot").join(&sub);
+    let res = core_extract_dtb_from_image(&p, &out_dir).map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Extracted {} DTB(s), {} DTBO entry(s) -> {}",
+            res.dtbs.len(),
+            res.dtbo_entries.len(),
+            res.output_dir
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn preview_boot_fstab_cmd(
+    state: State<'_, AppState>,
+    slug: String,
+    work_name: String,
+    fstab_rel_path: String,
+    opts: FstabPatchOptions,
+) -> Result<FstabPatchResult, String> {
+    core_preview_or_patch_boot_fstab(&state.pm, &slug, &work_name, &fstab_rel_path, &opts, true)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn patch_boot_fstab_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    work_name: String,
+    fstab_rel_path: String,
+    opts: FstabPatchOptions,
+) -> Result<FstabPatchResult, String> {
+    let res =
+        core_preview_or_patch_boot_fstab(&state.pm, &slug, &work_name, &fstab_rel_path, &opts, false)
+            .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Patched {} ({} flag(s) stripped)",
+            res.rel_path,
+            res.stripped_flags.len()
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn inject_boot_rc_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    work_name: String,
+    target_subdir: String,
+    filename: String,
+    content: String,
+    mode_octal: String,
+    fragment_folder: Option<String>,
+) -> Result<RcInjectResult, String> {
+    let res = core_inject_boot_rc_script(
+        &state.pm,
+        &slug,
+        &work_name,
+        &target_subdir,
+        &filename,
+        &content,
+        &mode_octal,
+        fragment_folder.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!("Injected {} (mode {}, {} B LF)", res.rel_path, res.mode_octal, res.bytes_written),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn read_ramdisk_manifest_cmd(
+    state: State<'_, AppState>,
+    slug: String,
+    work_name: String,
+    fragment_folder: Option<String>,
+) -> Result<RamdiskManifest, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    validate_filename(&work_name).map_err(|e| e.to_string())?;
+    let dir = state.pm.project_dir(&slug).map_err(|e| e.to_string())?;
+    let work_dir = ensure_inside_root(&dir.join("work/boot"), &dir.join("work/boot").join(&work_name))
+        .map_err(|e| e.to_string())?;
+    let target_dir = match fragment_folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => {
+            validate_filename(f).map_err(|e| e.to_string())?;
+            ensure_inside_root(&work_dir, &work_dir.join(f)).map_err(|e| e.to_string())?
+        }
+        None => ensure_inside_root(&work_dir, &work_dir.join("ramdisk")).map_err(|e| e.to_string())?,
+    };
+    let raw = fs::read_to_string(target_dir.join("ramdisk_manifest.json"))
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn build_magisk_module_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1771,6 +1980,15 @@ pub fn run() {
             validate_selinux_contexts_cmd,
             run_checkpolicy_cmd,
             compile_cil_policy_cmd,
+            inspect_boot_summary_cmd,
+            list_unpacked_boot_workspaces_cmd,
+            unpack_boot_v2_cmd,
+            repack_boot_v2_cmd,
+            extract_dtb_cmd,
+            preview_boot_fstab_cmd,
+            patch_boot_fstab_cmd,
+            inject_boot_rc_cmd,
+            read_ramdisk_manifest_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TSU Android Kitchen");

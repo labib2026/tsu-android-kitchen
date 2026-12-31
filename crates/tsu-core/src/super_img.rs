@@ -779,7 +779,7 @@ pub fn parse_lpdumps_json(
     }
 
     Ok(SuperInspectionReport {
-        source_path: source_path.display().to_string(),
+        source_path: crate::project_manager::clean_display_path(source_path),
         file_size_bytes,
         is_sparse,
         image_kind: image_kind.to_string(),

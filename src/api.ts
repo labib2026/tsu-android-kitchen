@@ -9,15 +9,22 @@ import type {
   AuditableTextFile,
   AutoLabelPlan,
   BootFileRow,
+  BootInspectSummary,
   BootKernelReport,
+  BootRepackOptions,
+  BootRepackV2Result,
   BootUnpackResult,
+  BootUnpackV2Result,
   CheckpolicyWithFixes,
   CilCompileWithFixes,
   DebloatResult,
+  DtbExtractResult,
   ElfDepsReport,
   F2fsRepackOptions,
   F2fsToolStatus,
   FaultLogReport,
+  FstabPatchOptions,
+  FstabPatchResult,
   FstabRow,
   FstabToggleEdit,
   LogLine,
@@ -35,6 +42,8 @@ import type {
   PropEditResult,
   PropFileContent,
   PropFileInfo,
+  RamdiskManifest,
+  RcInjectResult,
   RomAuditReport,
   SamsungTarInspection,
   SamsungTarUnpackResult,
@@ -275,6 +284,72 @@ export const api = {
       outFcName,
       policyVer,
       disableNeverallow,
+    }),
+  inspectBootSummary: (imagePath: string) =>
+    invoke<BootInspectSummary | null>("inspect_boot_summary_cmd", { imagePath }),
+  listUnpackedBootWorkspaces: (slug: string) =>
+    invoke<BootUnpackV2Result[]>("list_unpacked_boot_workspaces_cmd", { slug }),
+  unpackBootV2: (slug: string, imagePath: string, workName?: string | null) =>
+    invoke<BootUnpackV2Result>("unpack_boot_v2_cmd", {
+      slug,
+      imagePath,
+      workName: workName ?? null,
+    }),
+  repackBootV2: (slug: string, workName: string, options: BootRepackOptions) =>
+    invoke<BootRepackV2Result>("repack_boot_v2_cmd", { slug, workName, options }),
+  extractDtb: (slug: string, imagePath: string, outputSubdir?: string | null) =>
+    invoke<DtbExtractResult>("extract_dtb_cmd", {
+      slug,
+      imagePath,
+      outputSubdir: outputSubdir ?? null,
+    }),
+  previewBootFstab: (
+    slug: string,
+    workName: string,
+    fstabRelPath: string,
+    opts: FstabPatchOptions
+  ) =>
+    invoke<FstabPatchResult>("preview_boot_fstab_cmd", {
+      slug,
+      workName,
+      fstabRelPath,
+      opts,
+    }),
+  patchBootFstab: (
+    slug: string,
+    workName: string,
+    fstabRelPath: string,
+    opts: FstabPatchOptions
+  ) =>
+    invoke<FstabPatchResult>("patch_boot_fstab_cmd", {
+      slug,
+      workName,
+      fstabRelPath,
+      opts,
+    }),
+  injectBootRc: (
+    slug: string,
+    workName: string,
+    targetSubdir: string,
+    filename: string,
+    content: string,
+    modeOctal = "0644",
+    fragmentFolder?: string | null
+  ) =>
+    invoke<RcInjectResult>("inject_boot_rc_cmd", {
+      slug,
+      workName,
+      targetSubdir,
+      filename,
+      content,
+      modeOctal,
+      fragmentFolder: fragmentFolder ?? null,
+    }),
+  readRamdiskManifest: (slug: string, workName: string, fragmentFolder?: string | null) =>
+    invoke<RamdiskManifest>("read_ramdisk_manifest_cmd", {
+      slug,
+      workName,
+      fragmentFolder: fragmentFolder ?? null,
     }),
   pickFile: async (title: string, extensions?: string[]): Promise<string | null> => {
     const res = await open({

@@ -286,6 +286,197 @@ export interface BootUnpackResult {
   header_text: string | null;
 }
 
+export type BootImageType = "boot" | "init_boot" | "vendor_boot" | "dtbo";
+export type RamdiskCodec =
+  | "gzip"
+  | "lz4_legacy"
+  | "lz4_frame"
+  | "xz"
+  | "zstd"
+  | "bzip2"
+  | "raw_cpio"
+  | "none"
+  | "unknown";
+export type AvbRepackMode = "strip" | "preserve";
+
+export interface AvbFooterInfo {
+  present: boolean;
+  version_major: number;
+  version_minor: number;
+  original_image_size: number;
+  vbmeta_offset: number;
+  vbmeta_size: number;
+  image_total_size: number;
+}
+
+export interface VendorRamdiskFragmentMeta {
+  index: number;
+  ramdisk_size: number;
+  ramdisk_offset: number;
+  ramdisk_type: number;
+  ramdisk_type_name: string;
+  ramdisk_name: string;
+  board_id: number[];
+  codec: RamdiskCodec;
+  folder_name: string;
+}
+
+export interface BootHeaderMetadata {
+  image_type: BootImageType;
+  magic: string;
+  header_version: number;
+  page_size: number;
+  kernel_size: number;
+  kernel_addr: number;
+  ramdisk_size: number;
+  ramdisk_addr: number;
+  second_size: number;
+  second_addr: number;
+  tags_addr: number;
+  os_version_raw: number;
+  os_version: string | null;
+  os_patch_level: string | null;
+  name: string;
+  cmdline: string;
+  extra_cmdline: string;
+  recovery_dtbo_size: number;
+  recovery_dtbo_offset: number;
+  header_size: number;
+  dtb_size: number;
+  dtb_addr: number;
+  signature_size: number;
+  bootconfig_size: number;
+  vendor_ramdisk_table_size: number;
+  vendor_ramdisk_table_entry_num: number;
+  vendor_ramdisk_table_entry_size: number;
+  ramdisk_codec: RamdiskCodec;
+  avb_footer: AvbFooterInfo | null;
+  fragments: VendorRamdiskFragmentMeta[];
+  original_file_size: number;
+}
+
+export interface BootInspectSummary {
+  image_type: BootImageType;
+  header_version: number;
+  page_size: number;
+  kernel_size: number;
+  ramdisk_size: number;
+  dtb_size: number;
+  bootconfig_size: number;
+  signature_size: number;
+  ramdisk_codec: RamdiskCodec;
+  avb_footer_present: boolean;
+  fragment_count: number;
+  dtb_count: number;
+  os_version: string | null;
+  os_patch_level: string | null;
+  cmdline: string;
+}
+
+export interface CpioManifestEntry {
+  path: string;
+  ino: number;
+  mode: number;
+  uid: number;
+  gid: number;
+  nlink: number;
+  mtime: number;
+  filesize: number;
+  devmajor: number;
+  devminor: number;
+  rmajor: number;
+  rminor: number;
+  kind: string;
+  symlink_target?: string | null;
+}
+
+export interface RamdiskManifest {
+  format: string;
+  codec: RamdiskCodec;
+  entries: CpioManifestEntry[];
+}
+
+export interface DtbBlobInfo {
+  index: number;
+  filename: string;
+  offset: number;
+  totalsize: number;
+  fdt_version: number;
+}
+
+export interface DtboEntryInfo {
+  index: number;
+  filename: string;
+  dt_size: number;
+  dt_offset: number;
+  id: number;
+  rev: number;
+  custom: number[];
+}
+
+export interface DtbExtractResult {
+  source_image: string;
+  output_dir: string;
+  manifest_path: string;
+  dtbs: DtbBlobInfo[];
+  dtbo_entries: DtboEntryInfo[];
+}
+
+export interface BootUnpackV2Result {
+  source_image: string;
+  work_dir: string;
+  header_json_path: string;
+  header: BootHeaderMetadata;
+  extracted_files: string[];
+  ramdisk_entry_count: number;
+  discovered_fstabs: string[];
+  dtb_count: number;
+  warnings: string[];
+}
+
+export interface BootRepackOptions {
+  output_filename?: string | null;
+  cmdline_override?: string | null;
+  codec_override?: RamdiskCodec | null;
+  avb_mode: AvbRepackMode;
+}
+
+export interface BootRepackV2Result {
+  output_image: string;
+  output_size_bytes: number;
+  image_type: BootImageType;
+  header_version: number;
+  ramdisk_codec: RamdiskCodec;
+  avb_mode_applied: AvbRepackMode;
+  warnings: string[];
+}
+
+export interface FstabPatchOptions {
+  strip_fileencryption: boolean;
+  strip_metadata_encryption: boolean;
+  strip_avb: boolean;
+  strip_dm_verity: boolean;
+}
+
+export interface FstabPatchResult {
+  rel_path: string;
+  dry_run: boolean;
+  changed: boolean;
+  stripped_flags: string[];
+  diff: SideBySideDiffResult;
+  warnings: string[];
+}
+
+export interface RcInjectResult {
+  rel_path: string;
+  full_path: string;
+  mode_octal: string;
+  uid: number;
+  gid: number;
+  bytes_written: number;
+  manifest_updated: boolean;
+}
+
 export interface VbmetaInfo {
   path: string;
   magic: string;
