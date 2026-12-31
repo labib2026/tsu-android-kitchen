@@ -2,6 +2,20 @@
 
 All notable changes to **TSU Android Kitchen** are documented in this file.
 
+## [1.1.0] - 2026-12-31
+
+### Added
+- **Pure-Rust F2FS detection & superblock parser (`crates/tsu-core/src/f2fs.rs`):** Detects raw and sparse-wrapped F2FS images (`0xF2F52010` at offset `1024`), parsing `log_blocksize`, `block_count`, UTF-16LE `volume_name`, `uuid`, `cp_payload`, and feature flags (`ro`, `compression`, `verity`, `encrypt`, `casefold`).
+- **F2FS unpack/repack adapter & sandbox guards:** Explicit `OsString` argv wrappers for `mkfs.f2fs.exe`, `sload.f2fs.exe`, `dump.f2fs.exe`, and `fsck.f2fs.exe` (no shell interpolation), `F2FS_FEATURE_RO` & sparse output support, strict `..`/symlink workspace sandboxing, actionable missing-`bin/` errors, and NTSTATUS DLL-missing diagnostics (`0xC0000135` / `0xC000007B`).
+- **MCP Activity & Audit Log (`crates/tsu-core/src/mcp_audit.rs` + `McpAuditDrawer.tsx`):** `O_APPEND` JSONL audit logging on every `tsu-mcp.exe` tool call with a bounded 200-entry tail reader and collapsible live GUI drawer.
+- **v1.1.0 Desktop GUI Upgrade:**
+  - `F2FS` / `SPARSE · F2FS` badges, feature-flag chips (`RO`, `Compress`, `Verity`, `Encrypt`, `Casefold`), superblock inspector, and non-blocking missing-`bin/` banner in **Partitions & Meta**.
+  - Interactive horizontal **Super Partition & Slot Layout Map** bar chart with byte/MiB hover tooltips and click-to-select segments in **Super (Dynamic)**.
+  - **Side-by-Side Diff Viewer** for `build.prop`, VINTF `manifest.xml`, `file_contexts`, and `plat_sepolicy.cil` in **Compare / Diff**.
+  - **Interactive SELinux Rule Builder** running `checkfc.exe` / `checkpolicy.exe` with copyable `.cil` and `file_contexts` fix previews.
+- **Version bumped to `1.1.0`** across `Cargo.toml`, `Cargo.lock`, `package.json`, `src-tauri/tauri.conf.json`, and the GUI header/footer.
+- **Test coverage expanded to 92 unit/smoke tests** (`0` failures, `0` warnings).
+
 ## [1.0.0] - 2026-12-30
 
 ### Added
