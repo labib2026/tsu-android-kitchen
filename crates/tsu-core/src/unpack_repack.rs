@@ -56,6 +56,10 @@ pub struct ImageInspection {
     pub kind: ImageKind,
     pub magic_hex: String,
     pub sparse_info: Option<SparseHeaderInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_kind: Option<ImageKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f2fs_info: Option<crate::f2fs::F2fsSuperblockInfo>,
     pub details: String,
 }
 
@@ -177,13 +181,45 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
             } else {
                 None
             };
+            let (inner_kind, f2fs_info, inner_note) =
+                match crate::f2fs::peek_sparse_leading_bytes(path, 4096) {
+                    Ok(leading) if !leading.is_empty() => {
+                        if let Some(sb) = crate::f2fs::parse_f2fs_superblock(&leading) {
+                            let note = format!(
+                                " wrapping F2FS (vol='{}', block={}B, features=[{}])",
+                                sb.volume_name,
+                                sb.block_size,
+                                sb.features.names.join(",")
+                            );
+                            (Some(ImageKind::F2fs), Some(sb), note)
+                        } else if leading.len() >= 1028
+                            && u32::from_le_bytes([
+                                leading[1024],
+                                leading[1025],
+                                leading[1026],
+                                leading[1027],
+                            ]) == EROFS_SUPER_MAGIC_V1
+                        {
+                            (Some(ImageKind::Erofs), None, " wrapping EROFS".to_string())
+                        } else if leading.len() >= 1082
+                            && u16::from_le_bytes([leading[1080], leading[1081]]) == EXT4_SUPER_MAGIC
+                        {
+                            (Some(ImageKind::Ext4), None, " wrapping EXT4".to_string())
+                        } else {
+                            (None, None, String::new())
+                        }
+                    }
+                    _ => (None, None, String::new()),
+                };
             return Ok(ImageInspection {
                 path: path.to_path_buf(),
                 size_bytes,
                 kind: ImageKind::AndroidSparse,
                 magic_hex: "3AFF26ED".to_string(),
                 sparse_info,
-                details: "Android sparse image (magic 0xED26FF3A)".to_string(),
+                inner_kind,
+                f2fs_info,
+                details: format!("Android sparse image (magic 0xED26FF3A){inner_note}"),
             });
         }
         if m32 == LZ4_FRAME_MAGIC {
@@ -193,6 +229,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                 kind: ImageKind::Lz4Image,
                 magic_hex: "04224D18".to_string(),
                 sparse_info: None,
+                inner_kind: None,
+                f2fs_info: None,
                 details: "LZ4 frame compressed image (magic 04 22 4D 18)".to_string(),
             });
         }
@@ -203,6 +241,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                 kind: ImageKind::OtaPayload,
                 magic_hex,
                 sparse_info: None,
+                inner_kind: None,
+                f2fs_info: None,
                 details: "Android OTA payload.bin (magic CrAU)".to_string(),
             });
         }
@@ -213,6 +253,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                 kind: ImageKind::OtaZip,
                 magic_hex,
                 sparse_info: None,
+                inner_kind: None,
+                f2fs_info: None,
                 details: "ZIP archive / OTA package (magic PK..)".to_string(),
             });
         }
@@ -223,6 +265,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                 kind: ImageKind::AvbVbmeta,
                 magic_hex,
                 sparse_info: None,
+                inner_kind: None,
+                f2fs_info: None,
                 details: "Android Verified Boot vbmeta image (magic AVB0)".to_string(),
             });
         }
@@ -234,6 +278,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
             kind: ImageKind::AndroidBoot,
             magic_hex,
             sparse_info: None,
+            inner_kind: None,
+            f2fs_info: None,
             details: "Android boot/init_boot image (magic ANDROID!)".to_string(),
         });
     }
@@ -244,6 +290,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
             kind: ImageKind::AndroidBoot,
             magic_hex,
             sparse_info: None,
+            inner_kind: None,
+            f2fs_info: None,
             details: "Android vendor_boot image (magic VNDRBOOT)".to_string(),
         });
     }
@@ -268,6 +316,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                 kind: ImageKind::SamsungTar,
                 magic_hex: hex::encode_upper(&tar_hdr[257..262]),
                 sparse_info: None,
+                inner_kind: None,
+                f2fs_info: None,
                 details: details.to_string(),
             });
         }
@@ -287,17 +337,37 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                     kind: ImageKind::Erofs,
                     magic_hex: "E2E1F5E0".to_string(),
                     sparse_info: None,
+                    inner_kind: None,
+                    f2fs_info: None,
                     details: "EROFS filesystem image (offset 0x400 magic 0xE0F5E1E2)".to_string(),
                 });
             }
             if m == F2FS_SUPER_MAGIC {
+                let mut full_sb = vec![0u8; 4096];
+                file.seek(SeekFrom::Start(0))?;
+                let n_full = file.read(&mut full_sb)?;
+                full_sb.truncate(n_full);
+                let f2fs_info = crate::f2fs::parse_f2fs_superblock(&full_sb);
+                let details = if let Some(ref info) = f2fs_info {
+                    format!(
+                        "F2FS filesystem image (vol='{}', block={}B, blocks={}, features=[{}])",
+                        info.volume_name,
+                        info.block_size,
+                        info.block_count,
+                        info.features.names.join(",")
+                    )
+                } else {
+                    "F2FS filesystem image (offset 0x400 magic 0xF2F52010)".to_string()
+                };
                 return Ok(ImageInspection {
                     path: path.to_path_buf(),
                     size_bytes,
                     kind: ImageKind::F2fs,
                     magic_hex: "1020F5F2".to_string(),
                     sparse_info: None,
-                    details: "F2FS filesystem image (offset 0x400 magic 0xF2F52010)".to_string(),
+                    inner_kind: None,
+                    f2fs_info,
+                    details,
                 });
             }
         }
@@ -310,6 +380,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                     kind: ImageKind::Ext4,
                     magic_hex: "53EF".to_string(),
                     sparse_info: None,
+                    inner_kind: None,
+                    f2fs_info: None,
                     details: "EXT4 filesystem image (offset 0x438 magic 0xEF53)".to_string(),
                 });
             }
@@ -329,6 +401,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
                     kind: ImageKind::DynamicSuper,
                     magic_hex: "67446C61".to_string(),
                     sparse_info: None,
+                    inner_kind: None,
+                    f2fs_info: None,
                     details: "Android dynamic super.img (LP geometry magic at 0x1000)".to_string(),
                 });
             }
@@ -341,6 +415,8 @@ pub fn inspect_image(path: &Path) -> TsuResult<ImageInspection> {
         kind: ImageKind::RawUnknown,
         magic_hex,
         sparse_info: None,
+        inner_kind: None,
+        f2fs_info: None,
         details: "Raw or unrecognized binary image".to_string(),
     })
 }
@@ -2070,41 +2146,58 @@ impl FilesystemAdapter for F2fsAdapter {
     }
 
     fn is_available(&self, bin_mgr: &BinManager) -> bool {
-        bin_mgr.has_binary("mkfs.f2fs.exe")
+        let st = crate::f2fs::check_f2fs_tools(bin_mgr);
+        st.unpack_ready && st.repack_ready
     }
 
     fn unpack<'a>(
         &'a self,
-        _bin_mgr: &'a BinManager,
-        _image_path: &'a Path,
-        _partition_name: &'a str,
-        _work_partitions_dir: &'a Path,
-        _work_config_dir: &'a Path,
-        _log_tx: Option<mpsc::UnboundedSender<LogLine>>,
-        _cancel: Option<watch::Receiver<bool>>,
+        bin_mgr: &'a BinManager,
+        image_path: &'a Path,
+        partition_name: &'a str,
+        work_partitions_dir: &'a Path,
+        work_config_dir: &'a Path,
+        log_tx: Option<mpsc::UnboundedSender<LogLine>>,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'a, TsuResult<PartitionUnpackResult>> {
-        Box::pin(async {
-            Err(TsuError::ExternalBinaryRequired(
-                "f2fs unpack requires external binary".to_string(),
-            ))
+        Box::pin(async move {
+            crate::f2fs::unpack_f2fs_partition(
+                bin_mgr,
+                image_path,
+                partition_name,
+                work_partitions_dir,
+                work_config_dir,
+                log_tx,
+                cancel,
+            )
+            .await
         })
     }
 
     fn repack<'a>(
         &'a self,
-        _bin_mgr: &'a BinManager,
-        _partition_name: &'a str,
-        _partition_root: &'a Path,
-        _work_config_dir: &'a Path,
-        _out_dir: &'a Path,
-        _dry_run: bool,
-        _log_tx: Option<mpsc::UnboundedSender<LogLine>>,
-        _cancel: Option<watch::Receiver<bool>>,
+        bin_mgr: &'a BinManager,
+        partition_name: &'a str,
+        partition_root: &'a Path,
+        work_config_dir: &'a Path,
+        out_dir: &'a Path,
+        dry_run: bool,
+        log_tx: Option<mpsc::UnboundedSender<LogLine>>,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'a, TsuResult<PartitionRepackResult>> {
-        Box::pin(async {
-            Err(TsuError::ExternalBinaryRequired(
-                "mkfs.f2fs.exe (external binary required for f2fs repack)".to_string(),
-            ))
+        Box::pin(async move {
+            crate::f2fs::repack_f2fs_partition(
+                bin_mgr,
+                partition_name,
+                partition_root,
+                work_config_dir,
+                out_dir,
+                dry_run,
+                None,
+                log_tx,
+                cancel,
+            )
+            .await
         })
     }
 }
@@ -2198,23 +2291,37 @@ pub async fn repack_partition(
         )));
     }
 
-    // Choose adapter from existing raw/work image format, defaulting to EROFS
+    // Choose adapter from existing raw/work/stock image format (including sparse inner_kind
+    // or saved F2FS superblock metadata), defaulting to EROFS.
     let detected_kind = {
+        let f2fs_sb_marker = dir.join("work/config").join(format!("{clean_name}_f2fs_super.json"));
         let raw_c = dir.join("work/images").join(format!("{clean_name}.raw.img"));
         let img_c = dir.join("work/images").join(format!("{clean_name}.img"));
         let stock_c = dir.join("stock").join(format!("{clean_name}.img"));
-        if raw_c.is_file() {
-            inspect_image(&raw_c).ok().map(|i| i.kind)
+        let effective = |p: &Path| {
+            inspect_image(p).ok().map(|i| {
+                if i.kind == ImageKind::AndroidSparse {
+                    i.inner_kind.unwrap_or(i.kind)
+                } else {
+                    i.kind
+                }
+            })
+        };
+        if f2fs_sb_marker.is_file() {
+            Some(ImageKind::F2fs)
+        } else if raw_c.is_file() {
+            effective(&raw_c)
         } else if img_c.is_file() {
-            inspect_image(&img_c).ok().map(|i| i.kind)
+            effective(&img_c)
         } else if stock_c.is_file() {
-            inspect_image(&stock_c).ok().map(|i| i.kind)
+            effective(&stock_c)
         } else {
             None
         }
     };
     let adapter: Box<dyn FilesystemAdapter> = match detected_kind {
         Some(ImageKind::Ext4) => Box::new(Ext4Adapter),
+        Some(ImageKind::F2fs) => Box::new(F2fsAdapter),
         _ => Box::new(ErofsAdapter),
     };
     adapter
@@ -2265,6 +2372,24 @@ mod tests {
         xbuf[1080..1082].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
         fs::write(&ext4, &xbuf).unwrap();
         assert_eq!(inspect_image(&ext4).unwrap().kind, ImageKind::Ext4);
+
+        // F2FS magic at 1024 with superblock metadata
+        let f2fs = tmp.path().join("f2fs.img");
+        let mut fbuf = vec![0u8; 4096];
+        fbuf[1024..1028].copy_from_slice(&F2FS_SUPER_MAGIC.to_le_bytes());
+        fbuf[1024 + 16..1024 + 20].copy_from_slice(&12u32.to_le_bytes());
+        fbuf[1024 + 36..1024 + 44].copy_from_slice(&8192u64.to_le_bytes());
+        fbuf[1024 + 2180..1024 + 2184].copy_from_slice(
+            &(crate::f2fs::F2FS_FEATURE_RO | crate::f2fs::F2FS_FEATURE_VERITY).to_le_bytes(),
+        );
+        fs::write(&f2fs, &fbuf).unwrap();
+        let fi = inspect_image(&f2fs).unwrap();
+        assert_eq!(fi.kind, ImageKind::F2fs);
+        let finfo = fi.f2fs_info.expect("expected parsed f2fs_info");
+        assert_eq!(finfo.block_size, 4096);
+        assert_eq!(finfo.block_count, 8192);
+        assert!(finfo.features.ro);
+        assert!(finfo.features.verity);
 
         // AVB0 vbmeta
         let vb = tmp.path().join("vbmeta.img");

@@ -1,14 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { GitCompare, ArrowLeftRight, Search, ShieldCheck, ShieldAlert } from "lucide-react";
+import { GitCompare, ArrowLeftRight, Search, ShieldCheck, ShieldAlert, Columns2 } from "lucide-react";
 import { api, fmtBytes } from "../api";
 import type {
   AuditCategory,
   AuditFinding,
+  AuditableTextFile,
   PartitionDiff,
   PortDiffReport,
   PortDiffScope,
   ProjectSummary,
   RomAuditReport,
+  SideBySideDiffResult,
 } from "../types";
 
 interface Props {
@@ -17,8 +19,9 @@ interface Props {
   pushLog: (stream: string, line: string) => void;
 }
 
-type Mode = "single" | "cross" | "audit";
+type Mode = "side_by_side" | "single" | "cross" | "audit";
 type Filter = "all" | "added" | "removed" | "content_changed" | "metadata_changed";
+type TextCategoryFilter = "all" | "build.prop" | "vintf_manifest" | "file_contexts" | "sepolicy_cil";
 
 const AUDIT_CAT_LABELS: Record<AuditCategory, string> = {
   selinux_props: "SELinux Props",
@@ -36,7 +39,15 @@ const SCOPES: Array<{ id: PortDiffScope; label: string }> = [
 ];
 
 export const DiffTab: React.FC<Props> = ({ activeSlug, projects, pushLog }) => {
-  const [mode, setMode] = useState<Mode>("cross");
+  const [mode, setMode] = useState<Mode>("side_by_side");
+
+  // Side-by-side text diff state
+  const [sbsTargetMode, setSbsTargetMode] = useState<"stock_vs_work" | "base_vs_donor">("stock_vs_work");
+  const [auditableFiles, setAuditableFiles] = useState<AuditableTextFile[]>([]);
+  const [sbsCategory, setSbsCategory] = useState<TextCategoryFilter>("all");
+  const [sbsRelPath, setSbsRelPath] = useState("");
+  const [sbsChangesOnly, setSbsChangesOnly] = useState(false);
+  const [sbsDiff, setSbsDiff] = useState<SideBySideDiffResult | null>(null);
 
   // Single-project diff state
   const [partition, setPartition] = useState("system");
@@ -78,6 +89,60 @@ export const DiffTab: React.FC<Props> = ({ activeSlug, projects, pushLog }) => {
       })
       .catch(() => {});
   }, [baseSlug, donorSlug]);
+
+  useEffect(() => {
+    if (!baseSlug) return;
+    const donorArg = sbsTargetMode === "base_vs_donor" ? donorSlug : null;
+    if (sbsTargetMode === "base_vs_donor" && !donorSlug) return;
+    api
+      .listAuditableTextFiles(baseSlug, donorArg)
+      .then((files) => {
+        setAuditableFiles(files);
+        if (files.length > 0 && !sbsRelPath) setSbsRelPath(files[0].rel_path);
+      })
+      .catch(() => {});
+  }, [baseSlug, donorSlug, sbsTargetMode]);
+
+  const runSideBySideDiff = async (pathOverride?: string) => {
+    const targetPath = (pathOverride ?? sbsRelPath).trim();
+    if (!baseSlug || !targetPath) return;
+    setBusy(true);
+    try {
+      const donorArg = sbsTargetMode === "base_vs_donor" ? donorSlug : null;
+      const res = await api.diffTextFiles(baseSlug, donorArg, targetPath, 1500);
+      setSbsDiff(res);
+    } catch (e) {
+      pushLog("err", String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const filteredAuditableFiles = useMemo(() => {
+    return auditableFiles.filter((f) => {
+      if (sbsCategory !== "all") {
+        if (sbsCategory === "vintf_manifest") {
+          if (f.category !== "vintf_manifest" && f.category !== "vintf_matrix") return false;
+        } else if (f.category !== sbsCategory) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [auditableFiles, sbsCategory]);
+
+  const visibleSbsRows = useMemo(() => {
+    if (!sbsDiff) return [];
+    const q = query.trim().toLowerCase();
+    return sbsDiff.rows.filter((r) => {
+      if (sbsChangesOnly && r.status === "unchanged") return false;
+      if (!q) return true;
+      return (
+        (r.left_text ?? "").toLowerCase().includes(q) ||
+        (r.right_text ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [sbsDiff, sbsChangesOnly, query]);
 
   const runSingleDiff = async () => {
     if (!activeSlug || !partition.trim()) return;
@@ -162,6 +227,17 @@ export const DiffTab: React.FC<Props> = ({ activeSlug, projects, pushLog }) => {
           <GitCompare className="w-4 h-4 text-emerald-400" />
           <div className="inline-flex rounded border border-[#263241] bg-[#0b0f14] p-0.5 text-[11px]">
             <button
+              onClick={() => setMode("side_by_side")}
+              className={`px-2.5 py-1 rounded transition-colors inline-flex items-center gap-1 ${
+                mode === "side_by_side"
+                  ? "bg-teal-600/25 text-teal-300 font-medium"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Columns2 className="w-3 h-3" />
+              Side-by-Side Diff
+            </button>
+            <button
               onClick={() => setMode("single")}
               className={`px-2.5 py-1 rounded transition-colors ${
                 mode === "single"
@@ -169,7 +245,7 @@ export const DiffTab: React.FC<Props> = ({ activeSlug, projects, pushLog }) => {
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Single Project (stock vs work)
+              Tree Diff (stock vs work)
             </button>
             <button
               onClick={() => setMode("cross")}
@@ -198,7 +274,200 @@ export const DiffTab: React.FC<Props> = ({ activeSlug, projects, pushLog }) => {
         <span className="text-[10px] font-mono text-slate-500">Read-Only Inspector</span>
       </div>
 
-      {mode === "audit" ? (
+      {mode === "side_by_side" ? (
+        <div className="flex-1 flex flex-col gap-2.5 min-h-0">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              value={sbsTargetMode}
+              onChange={(e) => setSbsTargetMode(e.target.value as typeof sbsTargetMode)}
+              className="bg-[#0b0f14] border border-[#263241] rounded px-2 py-1 font-mono text-[11px]"
+            >
+              <option value="stock_vs_work">Stock vs Work</option>
+              <option value="base_vs_donor">Base vs Port/Donor</option>
+            </select>
+            <select
+              value={baseSlug}
+              onChange={(e) => setBaseSlug(e.target.value)}
+              className="bg-[#0b0f14] border border-[#263241] rounded px-2 py-1 font-mono text-[11px]"
+            >
+              {projects.map((p) => (
+                <option key={p.slug} value={p.slug}>
+                  {sbsTargetMode === "base_vs_donor" ? `Base: ${p.slug}` : `Project: ${p.slug}`}
+                </option>
+              ))}
+            </select>
+            {sbsTargetMode === "base_vs_donor" && (
+              <>
+                <ArrowLeftRight className="w-3.5 h-3.5 text-slate-500" />
+                <select
+                  value={donorSlug}
+                  onChange={(e) => setDonorSlug(e.target.value)}
+                  className="bg-[#0b0f14] border border-[#263241] rounded px-2 py-1 font-mono text-[11px]"
+                >
+                  {projects.map((p) => (
+                    <option key={p.slug} value={p.slug}>
+                      Port: {p.slug}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+
+            <div className="flex items-center gap-1 text-[10px]">
+              {(
+                [
+                  ["all", "All"],
+                  ["build.prop", "build.prop"],
+                  ["vintf_manifest", "VINTF XML"],
+                  ["file_contexts", "file_contexts"],
+                  ["sepolicy_cil", "plat_sepolicy.cil"],
+                ] as Array<[TextCategoryFilter, string]>
+              ).map(([cat, label]) => (
+                <button
+                  key={cat}
+                  onClick={() => setSbsCategory(cat)}
+                  className={`px-2 py-1 rounded border ${
+                    sbsCategory === cat
+                      ? "bg-[#18202a] border-teal-500 text-teal-300"
+                      : "bg-[#0b0f14] border-[#263241] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <input
+              value={sbsRelPath}
+              onChange={(e) => setSbsRelPath(e.target.value)}
+              list="auditable-files-list"
+              placeholder="Relative path under work/partitions/ (e.g. vendor/build.prop, vendor/etc/vintf/manifest.xml, system/etc/selinux/plat_sepolicy.cil)"
+              className="flex-1 bg-[#0b0f14] border border-[#263241] rounded px-2.5 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-teal-500"
+            />
+            <datalist id="auditable-files-list">
+              {filteredAuditableFiles.map((f) => (
+                <option key={f.rel_path} value={f.rel_path}>
+                  [{f.category}] {f.rel_path}
+                </option>
+              ))}
+            </datalist>
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={sbsChangesOnly}
+                onChange={(e) => setSbsChangesOnly(e.target.checked)}
+                className="accent-teal-500"
+              />
+              Changes only
+            </label>
+            <button
+              onClick={() => runSideBySideDiff()}
+              disabled={busy || !baseSlug || !sbsRelPath.trim()}
+              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white text-xs px-3 py-1 rounded font-medium whitespace-nowrap"
+            >
+              Diff File
+            </button>
+          </div>
+
+          {filteredAuditableFiles.length > 0 && (
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[10px] font-mono">
+              {filteredAuditableFiles.slice(0, 12).map((f) => (
+                <button
+                  key={f.rel_path}
+                  onClick={() => {
+                    setSbsRelPath(f.rel_path);
+                    runSideBySideDiff(f.rel_path);
+                  }}
+                  className={`px-2 py-0.5 rounded border whitespace-nowrap transition-colors ${
+                    sbsRelPath === f.rel_path
+                      ? "bg-teal-950/60 border-teal-700 text-teal-200"
+                      : "bg-[#0b0f14] border-[#263241] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {f.rel_path}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {sbsDiff ? (
+            <>
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                <div className="flex items-center gap-3">
+                  <span className="text-emerald-400">+{sbsDiff.added_lines} added</span>
+                  <span className="text-rose-400">-{sbsDiff.removed_lines} removed</span>
+                  <span className="text-amber-300">~{sbsDiff.modified_lines} modified</span>
+                  <span className="text-slate-500">{sbsDiff.unchanged_lines} unchanged</span>
+                </div>
+                <div className="relative w-60">
+                  <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Filter diff lines..."
+                    className="w-full bg-[#0b0f14] border border-[#263241] rounded pl-6 pr-2 py-0.5 text-[11px] font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto border border-[#263241] rounded bg-[#0b0f14]">
+                <table className="w-full text-[11px] font-mono border-collapse table-fixed">
+                  <thead className="sticky top-0 bg-[#11161d] border-b border-[#263241] text-slate-400 font-sans text-[10px]">
+                    <tr>
+                      <th className="w-10 py-1 px-1.5 text-right border-r border-[#1e2733]">#</th>
+                      <th className="py-1 px-2 text-left border-r border-[#263241] w-[calc(50%-2.5rem)]">
+                        {sbsDiff.left_label}
+                      </th>
+                      <th className="w-10 py-1 px-1.5 text-right border-r border-[#1e2733]">#</th>
+                      <th className="py-1 px-2 text-left w-[calc(50%-2.5rem)]">
+                        {sbsDiff.right_label}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleSbsRows.map((row, idx) => {
+                      const leftBg =
+                        row.status === "removed"
+                          ? "bg-rose-950/40 text-rose-200"
+                          : row.status === "modified"
+                          ? "bg-amber-950/35 text-amber-200"
+                          : "text-slate-300";
+                      const rightBg =
+                        row.status === "added"
+                          ? "bg-emerald-950/40 text-emerald-200"
+                          : row.status === "modified"
+                          ? "bg-amber-950/35 text-amber-200"
+                          : "text-slate-300";
+                      return (
+                        <tr key={idx} className="border-b border-[#141b24] align-top">
+                          <td className="px-1.5 py-0.5 text-right text-slate-600 border-r border-[#1e2733] select-none">
+                            {row.left_line_no ?? ""}
+                          </td>
+                          <td className={`px-2 py-0.5 border-r border-[#263241] whitespace-pre-wrap break-all ${leftBg}`}>
+                            {row.left_text ?? ""}
+                          </td>
+                          <td className="px-1.5 py-0.5 text-right text-slate-600 border-r border-[#1e2733] select-none">
+                            {row.right_line_no ?? ""}
+                          </td>
+                          <td className={`px-2 py-0.5 whitespace-pre-wrap break-all ${rightBg}`}>
+                            {row.right_text ?? ""}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 flex items-center justify-center text-xs text-slate-500 text-center px-6">
+              Select a <code>build.prop</code>, VINTF <code>manifest.xml</code>, <code>file_contexts</code>, or <code>plat_sepolicy.cil</code> file above to audit Stock vs. Port edits side-by-side.
+            </div>
+          )}
+        </div>
+      ) : mode === "audit" ? (
         <div className="flex-1 flex flex-col gap-2.5 min-h-0">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <select

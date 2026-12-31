@@ -16,6 +16,7 @@ import { BuildZipTab } from "./components/BuildZipTab";
 import { MagiskTab } from "./components/MagiskTab";
 import { VisualTreeTab } from "./components/VisualTreeTab";
 import { ToolsLogTab } from "./components/ToolsLogTab";
+import { McpAuditDrawer, McpAuditToggleButton } from "./components/McpAuditDrawer";
 
 type TabId = "projects" | "partitions" | "super" | "props" | "apklab" | "boot" | "diff" | "tree" | "debloat" | "magisk" | "zip" | "tools";
 
@@ -26,6 +27,8 @@ export default function App() {
   const [manifest, setManifest] = useState<ToolManifest | null>(null);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [appVersion, setAppVersion] = useState<string>(pkg.version);
+  const [mcpDrawerOpen, setMcpDrawerOpen] = useState(false);
+  const [mcpAuditCount, setMcpAuditCount] = useState(0);
 
   const pushLog = (stream: string, line: string) => {
     setLogs((prev) => [
@@ -153,6 +156,11 @@ export default function App() {
             <ShieldCheck className="w-3 h-3" />
             {manifest ? `${manifest.summary.ok_count}/${manifest.summary.total_entries} bins` : "loading…"}
           </button>
+          <McpAuditToggleButton
+            open={mcpDrawerOpen}
+            count={mcpAuditCount}
+            onToggle={() => setMcpDrawerOpen((v) => !v)}
+          />
         </div>
       </header>
 
@@ -214,17 +222,33 @@ export default function App() {
         </main>
       </div>
 
+      {/* Collapsible MCP Activity & Audit Log Drawer */}
+      <McpAuditDrawer
+        open={mcpDrawerOpen}
+        onToggle={() => setMcpDrawerOpen((v) => !v)}
+        onCountChange={setMcpAuditCount}
+      />
+
       {/* Compact status/log footer */}
       <footer className="h-7 shrink-0 bg-[#11161d] border-t border-[#263241] px-3 flex items-center justify-between text-[11px] font-mono">
         <div className="truncate text-slate-400">
-          {lastLog ? `[${lastLog.stream}] ${lastLog.line}` : "Ready — TSU Android Kitchen"}
+          {lastLog ? `[${lastLog.stream}] ${lastLog.line}` : `Ready — TSU Android Kitchen v${appVersion}`}
         </div>
-        <button
-          onClick={() => setTab("tools")}
-          className="text-slate-500 hover:text-slate-200 shrink-0 ml-2"
-        >
-          {logs.length} lines
-        </button>
+        <div className="flex items-center gap-3 shrink-0 ml-2">
+          <span className="text-slate-500">v{appVersion}</span>
+          <button
+            onClick={() => setMcpDrawerOpen((v) => !v)}
+            className="text-emerald-400/90 hover:text-emerald-300"
+          >
+            MCP Audit ({mcpAuditCount})
+          </button>
+          <button
+            onClick={() => setTab("tools")}
+            className="text-slate-500 hover:text-slate-200"
+          >
+            {logs.length} lines
+          </button>
+        </div>
       </footer>
     </div>
   );

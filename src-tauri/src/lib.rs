@@ -22,11 +22,25 @@ use tsu_core::boot_lab::{
     patch_vbmeta_named_copy, repack_boot, unpack_boot, BootUnpackResult, FstabRow,
     FstabToggleEdit, VbmetaInfo,
 };
-use tsu_core::diff_engine::{diff_trees, PartitionDiff};
+use tsu_core::diff_engine::{diff_text_side_by_side, diff_trees, PartitionDiff, SideBySideDiffResult};
 use tsu_core::elf_deps::{check_elf_deps as core_check_elf_deps, ElfDepsReport};
+use tsu_core::f2fs::{
+    check_f2fs_tools as core_check_f2fs_tools, repack_f2fs_partition, F2fsRepackOptions,
+    F2fsSuperblockInfo, F2fsToolStatus,
+};
 use tsu_core::fault_log::{parse_fault_log as core_parse_fault_log, FaultLogReport};
 use tsu_core::magisk_builder::{
     build_magisk_module as core_build_magisk_module, MagiskBuildResult, MagiskModuleConfig,
+};
+use tsu_core::mcp_audit::{
+    clear_audit_log as core_clear_audit_log, read_recent_audit_entries, McpAuditEntry,
+    DEFAULT_AUDIT_LIMIT,
+};
+use tsu_core::selinux_verify::{
+    compile_cil_policy as core_compile_cil_policy, compile_conf_policy as core_compile_conf_policy,
+    decompile_policy_to_cil as core_decompile_policy_to_cil, suggest_selinux_fixes,
+    validate_contexts as core_validate_contexts, CheckpolicyResult, CilCompileResult, ContextMode,
+    ContextValidationResult, SelinuxFixSuggestion,
 };
 use tsu_core::metadata::{
     auto_label_metadata, parse_file_contexts, parse_fs_config, serialize_file_contexts,
@@ -135,10 +149,46 @@ struct WorkspacePartitionRow {
     source: String,
     size_bytes: u64,
     kind: String,
+    inner_kind: Option<String>,
     magic_hex: String,
+    f2fs_info: Option<F2fsSuperblockInfo>,
     unpacked: bool,
     has_fs_config: bool,
     has_file_contexts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SelinuxValidateWithFixes {
+    validation: ContextValidationResult,
+    fixes: Vec<SelinuxFixSuggestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpolicyWithFixes {
+    result: CheckpolicyResult,
+    fixes: Vec<SelinuxFixSuggestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CilCompileWithFixes {
+    result: CilCompileResult,
+    fixes: Vec<SelinuxFixSuggestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SelinuxWorkspaceFiles {
+    sepolicy_files: Vec<String>,
+    context_files: Vec<String>,
+    cil_files: Vec<String>,
+    conf_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditableTextFile {
+    rel_path: String,
+    category: String,
+    has_left: bool,
+    has_right: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,7 +314,11 @@ fn list_workspace_partitions(
                     .as_ref()
                     .map(|i| format!("{:?}", i.kind))
                     .unwrap_or_else(|| "Unknown".to_string()),
-                magic_hex: info.map(|i| i.magic_hex).unwrap_or_default(),
+                inner_kind: info
+                    .as_ref()
+                    .and_then(|i| i.inner_kind.map(|k| format!("{:?}", k))),
+                magic_hex: info.as_ref().map(|i| i.magic_hex.clone()).unwrap_or_default(),
+                f2fs_info: info.and_then(|i| i.f2fs_info),
                 unpacked: dir.join("work/partitions").join(clean).is_dir(),
                 has_fs_config: dir
                     .join("work/config")
@@ -1220,6 +1274,403 @@ fn compare_donor_base_cmd(
 }
 
 #[tauri::command]
+fn check_f2fs_tools_cmd(state: State<'_, AppState>) -> Result<F2fsToolStatus, String> {
+    Ok(core_check_f2fs_tools(&state.bin_mgr))
+}
+
+#[tauri::command]
+async fn repack_f2fs_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    partition_name: String,
+    dry_run: bool,
+    options: Option<F2fsRepackOptions>,
+) -> Result<PartitionRepackResult, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    validate_filename(&partition_name).map_err(|e| e.to_string())?;
+    let dir = state.pm.project_dir(&slug).map_err(|e| e.to_string())?;
+    let clean = partition_name.strip_suffix(".img").unwrap_or(&partition_name);
+    let log_tx = spawn_log_forwarder(app);
+    let cancel = state.start_cancel_token();
+    let res = repack_f2fs_partition(
+        &state.bin_mgr,
+        clean,
+        &dir.join("work/partitions").join(clean),
+        &dir.join("work/config"),
+        &dir.join("out"),
+        dry_run,
+        options.as_ref(),
+        Some(log_tx),
+        Some(cancel),
+    )
+    .await;
+    state.clear_cancel_token();
+    res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_mcp_audit_log_cmd(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<McpAuditEntry>, String> {
+    read_recent_audit_entries(
+        state.pm.projects_root(),
+        limit.unwrap_or(DEFAULT_AUDIT_LIMIT),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_mcp_audit_log_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    core_clear_audit_log(state.pm.projects_root()).map_err(|e| e.to_string())
+}
+
+fn classify_auditable_file(rel: &str) -> Option<&'static str> {
+    let lower = rel.to_ascii_lowercase();
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+    if fname.ends_with(".prop") {
+        Some("build.prop")
+    } else if fname.contains("manifest") && fname.ends_with(".xml") {
+        Some("vintf_manifest")
+    } else if fname.contains("compatibility_matrix") && fname.ends_with(".xml") {
+        Some("vintf_matrix")
+    } else if fname.contains("file_contexts") || fname.ends_with("_file_contexts") {
+        Some("file_contexts")
+    } else if fname.ends_with(".cil") {
+        Some("sepolicy_cil")
+    } else {
+        None
+    }
+}
+
+fn collect_auditable_files(root: &Path) -> std::collections::BTreeMap<String, &'static str> {
+    let mut map = std::collections::BTreeMap::new();
+    if !root.is_dir() {
+        return map;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let key = rel.to_string_lossy().replace('\\', "/");
+                    if let Some(cat) = classify_auditable_file(&key) {
+                        map.insert(key, cat);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+#[tauri::command]
+fn list_auditable_text_files_cmd(
+    state: State<'_, AppState>,
+    base_project: String,
+    donor_project: Option<String>,
+) -> Result<Vec<AuditableTextFile>, String> {
+    validate_slug(&base_project).map_err(|e| e.to_string())?;
+    let base_dir = state.pm.project_dir(&base_project).map_err(|e| e.to_string())?;
+
+    let (left_map, right_map) = if let Some(donor) = donor_project.filter(|s| !s.trim().is_empty()) {
+        validate_slug(&donor).map_err(|e| e.to_string())?;
+        let donor_dir = state.pm.project_dir(&donor).map_err(|e| e.to_string())?;
+        (
+            collect_auditable_files(&base_dir.join("work/partitions")),
+            collect_auditable_files(&donor_dir.join("work/partitions")),
+        )
+    } else {
+        (
+            collect_auditable_files(&base_dir.join("stock/partitions")),
+            collect_auditable_files(&base_dir.join("work/partitions")),
+        )
+    };
+
+    let mut all: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    all.extend(left_map.keys().cloned());
+    all.extend(right_map.keys().cloned());
+
+    let mut out = Vec::with_capacity(all.len());
+    for rel in all {
+        let cat = right_map
+            .get(&rel)
+            .or_else(|| left_map.get(&rel))
+            .copied()
+            .unwrap_or("text");
+        out.push(AuditableTextFile {
+            has_left: left_map.contains_key(&rel),
+            has_right: right_map.contains_key(&rel),
+            category: cat.to_string(),
+            rel_path: rel,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn diff_text_files_cmd(
+    state: State<'_, AppState>,
+    base_project: String,
+    donor_project: Option<String>,
+    rel_path: String,
+    max_rows: Option<usize>,
+) -> Result<SideBySideDiffResult, String> {
+    validate_slug(&base_project).map_err(|e| e.to_string())?;
+    let rel_clean = rel_path.trim().trim_start_matches('/').replace('\\', "/");
+    if rel_clean.is_empty() || rel_clean.contains("..") {
+        return Err("Invalid relative path for side-by-side diff".to_string());
+    }
+    let base_dir = state.pm.project_dir(&base_project).map_err(|e| e.to_string())?;
+
+    let (left_root, right_root, left_label, right_label) =
+        if let Some(donor) = donor_project.filter(|s| !s.trim().is_empty()) {
+            validate_slug(&donor).map_err(|e| e.to_string())?;
+            let donor_dir = state.pm.project_dir(&donor).map_err(|e| e.to_string())?;
+            (
+                base_dir.join("work/partitions"),
+                donor_dir.join("work/partitions"),
+                format!("Base ({base_project})"),
+                format!("Port / Donor ({donor})"),
+            )
+        } else {
+            (
+                base_dir.join("stock/partitions"),
+                base_dir.join("work/partitions"),
+                format!("Stock ({base_project})"),
+                format!("Work ({base_project})"),
+            )
+        };
+
+    let left_path = ensure_inside_root(&left_root, &left_root.join(&rel_clean))
+        .map_err(|e| e.to_string())?;
+    let right_path = ensure_inside_root(&right_root, &right_root.join(&rel_clean))
+        .map_err(|e| e.to_string())?;
+
+    let left_text = if left_path.is_file() {
+        String::from_utf8_lossy(&fs::read(&left_path).map_err(|e| e.to_string())?).into_owned()
+    } else {
+        String::new()
+    };
+    let right_text = if right_path.is_file() {
+        String::from_utf8_lossy(&fs::read(&right_path).map_err(|e| e.to_string())?).into_owned()
+    } else {
+        String::new()
+    };
+
+    Ok(diff_text_side_by_side(
+        &left_label,
+        &right_label,
+        &left_text,
+        &right_text,
+        max_rows.unwrap_or(1500),
+    ))
+}
+
+#[tauri::command]
+fn discover_selinux_files_cmd(
+    state: State<'_, AppState>,
+    slug: String,
+) -> Result<SelinuxWorkspaceFiles, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    let dir = state.pm.project_dir(&slug).map_err(|e| e.to_string())?;
+    let mut sepolicy_files = Vec::new();
+    let mut context_files = Vec::new();
+    let mut cil_files = Vec::new();
+    let mut conf_files = Vec::new();
+
+    for sub in ["work/config", "work/partitions", "out"] {
+        let root = dir.join(sub);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&cur) else { continue };
+            for entry in rd.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    let full = p.display().to_string();
+                    if fname == "sepolicy" || fname == "precompiled_sepolicy" || fname.ends_with(".sepolicy") {
+                        sepolicy_files.push(full);
+                    } else if fname.contains("file_contexts")
+                        || fname.contains("service_contexts")
+                        || fname.contains("property_contexts")
+                    {
+                        context_files.push(full);
+                    } else if fname.ends_with(".cil") {
+                        cil_files.push(full);
+                    } else if fname.ends_with("policy.conf") || fname.ends_with(".conf") && fname.contains("policy") {
+                        conf_files.push(full);
+                    }
+                }
+            }
+        }
+    }
+
+    sepolicy_files.sort();
+    context_files.sort();
+    cil_files.sort();
+    conf_files.sort();
+    Ok(SelinuxWorkspaceFiles {
+        sepolicy_files,
+        context_files,
+        cil_files,
+        conf_files,
+    })
+}
+
+#[tauri::command]
+async fn validate_selinux_contexts_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sepolicy_path: String,
+    context_paths: Vec<String>,
+    mode: Option<String>,
+    allow_empty: Option<bool>,
+) -> Result<SelinuxValidateWithFixes, String> {
+    let safe_pol = ensure_inside_root(state.pm.projects_root(), Path::new(&sepolicy_path))
+        .map_err(|e| e.to_string())?;
+    let mut safe_ctxs = Vec::with_capacity(context_paths.len());
+    for c in &context_paths {
+        safe_ctxs.push(
+            ensure_inside_root(state.pm.projects_root(), Path::new(c))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let parsed_mode = match mode.as_deref().unwrap_or("file_contexts").to_ascii_lowercase().as_str() {
+        "service_contexts" | "service" => ContextMode::ServiceContexts,
+        "property_contexts" | "property" => ContextMode::PropertyContexts,
+        _ => ContextMode::FileContexts,
+    };
+    let validation = core_validate_contexts(
+        &state.bin_mgr,
+        &safe_pol,
+        &safe_ctxs,
+        parsed_mode,
+        allow_empty.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let fixes = suggest_selinux_fixes(&validation.diagnostics, &validation.stderr);
+    emit_sys(
+        &app,
+        format!(
+            "checkfc ({:?}): {} ({} diagnostic(s), {} fix suggestion(s))",
+            validation.mode,
+            if validation.ok { "PASS" } else { "FAIL" },
+            validation.diagnostics.len(),
+            fixes.len()
+        ),
+    );
+    Ok(SelinuxValidateWithFixes { validation, fixes })
+}
+
+#[tauri::command]
+async fn run_checkpolicy_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    action: String,
+    input_path: String,
+    output_name: String,
+    policy_ver: Option<u32>,
+) -> Result<CheckpolicyWithFixes, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    validate_filename(&output_name).map_err(|e| e.to_string())?;
+    let safe_in = ensure_inside_root(state.pm.projects_root(), Path::new(&input_path))
+        .map_err(|e| e.to_string())?;
+    let out_path = state
+        .pm
+        .project_dir(&slug)
+        .map_err(|e| e.to_string())?
+        .join("out")
+        .join(&output_name);
+    let result = match action.to_ascii_lowercase().as_str() {
+        "export_cil" => {
+            core_compile_conf_policy(&state.bin_mgr, &safe_in, &out_path, policy_ver.unwrap_or(30), true)
+                .await
+        }
+        "decompile_cil" => {
+            core_decompile_policy_to_cil(&state.bin_mgr, &safe_in, &out_path).await
+        }
+        _ => {
+            core_compile_conf_policy(&state.bin_mgr, &safe_in, &out_path, policy_ver.unwrap_or(30), false)
+                .await
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    let fixes = suggest_selinux_fixes(&[], &result.stderr);
+    emit_sys(
+        &app,
+        format!(
+            "checkpolicy ({action}): {} ({} fix suggestion(s))",
+            if result.ok { "PASS" } else { "FAIL" },
+            fixes.len()
+        ),
+    );
+    Ok(CheckpolicyWithFixes { result, fixes })
+}
+
+#[tauri::command]
+async fn compile_cil_policy_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    cil_paths: Vec<String>,
+    out_sepolicy_name: Option<String>,
+    out_fc_name: Option<String>,
+    policy_ver: Option<u32>,
+    disable_neverallow: Option<bool>,
+) -> Result<CilCompileWithFixes, String> {
+    validate_slug(&slug).map_err(|e| e.to_string())?;
+    let pol_name = out_sepolicy_name.unwrap_or_else(|| "sepolicy".to_string());
+    let fc_name = out_fc_name.unwrap_or_else(|| "file_contexts.compiled".to_string());
+    validate_filename(&pol_name).map_err(|e| e.to_string())?;
+    validate_filename(&fc_name).map_err(|e| e.to_string())?;
+    let mut safe_cils = Vec::with_capacity(cil_paths.len());
+    for c in &cil_paths {
+        safe_cils.push(
+            ensure_inside_root(state.pm.projects_root(), Path::new(c))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let out_dir = state
+        .pm
+        .project_dir(&slug)
+        .map_err(|e| e.to_string())?
+        .join("out");
+    let result = core_compile_cil_policy(
+        &state.bin_mgr,
+        &safe_cils,
+        &out_dir.join(pol_name),
+        &out_dir.join(fc_name),
+        policy_ver.unwrap_or(30),
+        disable_neverallow.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let fixes = suggest_selinux_fixes(&[], &result.stderr);
+    emit_sys(
+        &app,
+        format!(
+            "secilc: {} ({} fix suggestion(s))",
+            if result.ok { "PASS" } else { "FAIL" },
+            fixes.len()
+        ),
+    );
+    Ok(CilCompileWithFixes { result, fixes })
+}
+
+#[tauri::command]
 fn build_magisk_module_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1310,6 +1761,16 @@ pub fn run() {
             inspect_boot_kernel_cmd,
             check_elf_deps_cmd,
             parse_fault_log_cmd,
+            check_f2fs_tools_cmd,
+            repack_f2fs_cmd,
+            get_mcp_audit_log_cmd,
+            clear_mcp_audit_log_cmd,
+            list_auditable_text_files_cmd,
+            diff_text_files_cmd,
+            discover_selinux_files_cmd,
+            validate_selinux_contexts_cmd,
+            run_checkpolicy_cmd,
+            compile_cil_policy_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TSU Android Kitchen");

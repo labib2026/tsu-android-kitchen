@@ -556,6 +556,153 @@ pub async fn decompile_policy_to_cil(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelinuxFixSuggestion {
+    pub title: String,
+    pub target_kind: String, // "cil" | "file_contexts"
+    pub target_file: Option<String>,
+    pub line: Option<usize>,
+    pub snippet: String,
+    pub explanation: String,
+}
+
+/// Generates static, copyable `.cil` or `file_contexts` fix previews from `checkfc`/`checkpolicy`/`secilc` diagnostics.
+pub fn suggest_selinux_fixes(
+    diagnostics: &[ContextDiagnostic],
+    raw_stderr: &str,
+) -> Vec<SelinuxFixSuggestion> {
+    use regex::Regex;
+    use std::collections::BTreeSet;
+
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let re_undef_type =
+        Regex::new(r"(?i)(?:type\s+([a-zA-Z0-9_]+)\s+is\s+not\s+defined|unknown\s+type\s+([a-zA-Z0-9_]+))")
+            .unwrap();
+    let re_ctx_parts =
+        Regex::new(r"u:([a-zA-Z0-9_]+):([a-zA-Z0-9_]+):s0").unwrap();
+    let re_dup_regex =
+        Regex::new(r#"(?i)(?:Duplicate regular expression|multiple different specifications for)\s+["']?([^"'\s]+)["']?"#)
+            .unwrap();
+    let re_role_invalid =
+        Regex::new(r"(?i)role\s+([a-zA-Z0-9_]+)\s+is\s+not\s+valid\s+for\s+type\s+([a-zA-Z0-9_]+)")
+            .unwrap();
+    let re_neverallow =
+        Regex::new(r"(?i)neverallow").unwrap();
+
+    let mut items: Vec<(Option<String>, Option<usize>, String)> = diagnostics
+        .iter()
+        .map(|d| {
+            (
+                (!d.file.is_empty()).then(|| d.file.clone()),
+                d.line,
+                d.message.clone(),
+            )
+        })
+        .collect();
+
+    if items.is_empty() && !raw_stderr.trim().is_empty() {
+        for line in raw_stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            items.push((None, None, line.to_string()));
+        }
+    }
+
+    for (file, line, msg) in items {
+        if let Some(cap) = re_undef_type.captures(&msg) {
+            let tname = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("custom_file");
+            let role = re_ctx_parts
+                .captures(&msg)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+                .unwrap_or("object_r");
+            let snippet = format!(
+                "(type {tname})\n(roletype {role} {tname})\n(typeattributeset file_type ({tname}))"
+            );
+            if seen.insert(("cil".to_string(), snippet.clone())) {
+                out.push(SelinuxFixSuggestion {
+                    title: format!("Declare missing SELinux type '{tname}' in .cil"),
+                    target_kind: "cil".to_string(),
+                    target_file: file.clone(),
+                    line,
+                    snippet,
+                    explanation: format!(
+                        "Defines type '{tname}' and binds it to role '{role}' and file_type attribute before compiling with secilc."
+                    ),
+                });
+            }
+            let fc_fallback = format!("/<target_path> -- u:{role}:vendor_file:s0");
+            if seen.insert(("file_contexts".to_string(), fc_fallback.clone())) {
+                out.push(SelinuxFixSuggestion {
+                    title: format!("Or relabel context using existing type instead of '{tname}'"),
+                    target_kind: "file_contexts".to_string(),
+                    target_file: file.clone(),
+                    line,
+                    snippet: fc_fallback,
+                    explanation: format!(
+                        "Alternative to adding a new type: update the offending file_contexts line to an existing stock type."
+                    ),
+                });
+            }
+        }
+
+        if let Some(cap) = re_role_invalid.captures(&msg) {
+            let role = &cap[1];
+            let tname = &cap[2];
+            let snippet = format!("(roletype {role} {tname})");
+            if seen.insert(("cil".to_string(), snippet.clone())) {
+                out.push(SelinuxFixSuggestion {
+                    title: format!("Bind role '{role}' to type '{tname}'"),
+                    target_kind: "cil".to_string(),
+                    target_file: file.clone(),
+                    line,
+                    snippet,
+                    explanation: "Allows the specified SELinux role to associate with this type in CIL policy.".to_string(),
+                });
+            }
+        }
+
+        if let Some(cap) = re_dup_regex.captures(&msg) {
+            let pattern = &cap[1];
+            let snippet = format!(
+                "# Keep only ONE authoritative specification for {pattern}:\n{pattern} -- u:object_r:vendor_file:s0"
+            );
+            if seen.insert(("file_contexts".to_string(), snippet.clone())) {
+                out.push(SelinuxFixSuggestion {
+                    title: format!("Deduplicate conflicting file_contexts regex '{pattern}'"),
+                    target_kind: "file_contexts".to_string(),
+                    target_file: file.clone(),
+                    line,
+                    snippet,
+                    explanation: format!(
+                        "Remove duplicate regex entries for '{pattern}' across plat/vendor/product file_contexts so checkfc passes."
+                    ),
+                });
+            }
+        }
+
+        if re_neverallow.is_match(&msg) {
+            let snippet = "; Review conflicting allow rule — do NOT bypass CTS neverallow.\n; Scope the rule to a dedicated vendor domain or remove the offending permission:\n; (allow <source_domain> <target_type> (file (read getattr open)))".to_string();
+            if seen.insert(("cil".to_string(), snippet.clone())) {
+                out.push(SelinuxFixSuggestion {
+                    title: "Resolve neverallow policy conflict".to_string(),
+                    target_kind: "cil".to_string(),
+                    target_file: file.clone(),
+                    line,
+                    snippet,
+                    explanation: "Narrow the offending allow rule or isolate the domain to comply with AOSP neverallow assertions.".to_string(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +1084,16 @@ sid kernel u:system_r:kernel_t:s0 - s0
         );
         assert_eq!(res.exit_code, 0);
         assert!(res.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn generates_cil_and_file_contexts_fix_snippets_from_diagnostics() {
+        let diags = parse_checkfc_diagnostics(
+            "vendor_file_contexts:12: error: invalid context 'u:object_r:vendor_custom_t:s0': type vendor_custom_t is not defined\n\
+             vendor_file_contexts:18: error: Duplicate regular expression \"/vendor/bin/foo\"\n",
+        );
+        let suggestions = suggest_selinux_fixes(&diags, "");
+        assert!(suggestions.iter().any(|s| s.target_kind == "cil" && s.snippet.contains("(type vendor_custom_t)")));
+        assert!(suggestions.iter().any(|s| s.target_kind == "file_contexts" && s.snippet.contains("/vendor/bin/foo")));
     }
 }

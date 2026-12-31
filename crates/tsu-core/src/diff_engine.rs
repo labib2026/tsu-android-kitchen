@@ -185,6 +185,206 @@ pub fn diff_trees(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideBySideLine {
+    pub left_line_no: Option<usize>,
+    pub right_line_no: Option<usize>,
+    pub left_text: Option<String>,
+    pub right_text: Option<String>,
+    pub status: String, // "unchanged" | "added" | "removed" | "modified"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideBySideDiffResult {
+    pub left_label: String,
+    pub right_label: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub modified_lines: usize,
+    pub unchanged_lines: usize,
+    pub truncated: bool,
+    pub rows: Vec<SideBySideLine>,
+}
+
+pub fn diff_text_side_by_side(
+    left_label: &str,
+    right_label: &str,
+    left_text: &str,
+    right_text: &str,
+    max_rows: usize,
+) -> SideBySideDiffResult {
+    let left_lines: Vec<&str> = left_text.lines().collect();
+    let right_lines: Vec<&str> = right_text.lines().collect();
+    let cap = max_rows.max(1);
+
+    enum Op {
+        Equal(usize, usize),
+        Remove(usize),
+        Add(usize),
+    }
+
+    let ops: Vec<Op> = if left_lines.len().saturating_mul(right_lines.len()) <= 400_000 {
+        let n = left_lines.len();
+        let m = right_lines.len();
+        let mut dp = vec![0u32; (n + 1) * (m + 1)];
+        let stride = m + 1;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * stride + j] = if left_lines[i] == right_lines[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(n + m);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if left_lines[i] == right_lines[j] {
+                out.push(Op::Equal(i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                out.push(Op::Remove(i));
+                i += 1;
+            } else {
+                out.push(Op::Add(j));
+                j += 1;
+            }
+        }
+        while i < n {
+            out.push(Op::Remove(i));
+            i += 1;
+        }
+        while j < m {
+            out.push(Op::Add(j));
+            j += 1;
+        }
+        out
+    } else {
+        // Large-file fast linear pairing fallback
+        let max_len = left_lines.len().max(right_lines.len());
+        let mut out = Vec::with_capacity(max_len);
+        for idx in 0..max_len {
+            match (left_lines.get(idx), right_lines.get(idx)) {
+                (Some(l), Some(r)) if l == r => out.push(Op::Equal(idx, idx)),
+                (Some(_), Some(_)) => {
+                    out.push(Op::Remove(idx));
+                    out.push(Op::Add(idx));
+                }
+                (Some(_), None) => out.push(Op::Remove(idx)),
+                (None, Some(_)) => out.push(Op::Add(idx)),
+                (None, None) => {}
+            }
+        }
+        out
+    };
+
+    let mut rows = Vec::new();
+    let mut added_lines = 0usize;
+    let mut removed_lines = 0usize;
+    let mut modified_lines = 0usize;
+    let mut unchanged_lines = 0usize;
+    let mut truncated = false;
+
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        match ops[idx] {
+            Op::Equal(li, ri) => {
+                unchanged_lines += 1;
+                if rows.len() < cap {
+                    rows.push(SideBySideLine {
+                        left_line_no: Some(li + 1),
+                        right_line_no: Some(ri + 1),
+                        left_text: Some(left_lines[li].to_string()),
+                        right_text: Some(right_lines[ri].to_string()),
+                        status: "unchanged".to_string(),
+                    });
+                } else {
+                    truncated = true;
+                }
+                idx += 1;
+            }
+            Op::Remove(_) | Op::Add(_) => {
+                let mut rem_run = Vec::new();
+                let mut add_run = Vec::new();
+                while idx < ops.len() {
+                    match ops[idx] {
+                        Op::Remove(li) => {
+                            rem_run.push(li);
+                            idx += 1;
+                        }
+                        Op::Add(ri) => {
+                            add_run.push(ri);
+                            idx += 1;
+                        }
+                        Op::Equal(_, _) => break,
+                    }
+                }
+                let pair_len = rem_run.len().max(add_run.len());
+                for p in 0..pair_len {
+                    match (rem_run.get(p).copied(), add_run.get(p).copied()) {
+                        (Some(li), Some(ri)) => {
+                            modified_lines += 1;
+                            if rows.len() < cap {
+                                rows.push(SideBySideLine {
+                                    left_line_no: Some(li + 1),
+                                    right_line_no: Some(ri + 1),
+                                    left_text: Some(left_lines[li].to_string()),
+                                    right_text: Some(right_lines[ri].to_string()),
+                                    status: "modified".to_string(),
+                                });
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        (Some(li), None) => {
+                            removed_lines += 1;
+                            if rows.len() < cap {
+                                rows.push(SideBySideLine {
+                                    left_line_no: Some(li + 1),
+                                    right_line_no: None,
+                                    left_text: Some(left_lines[li].to_string()),
+                                    right_text: None,
+                                    status: "removed".to_string(),
+                                });
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        (None, Some(ri)) => {
+                            added_lines += 1;
+                            if rows.len() < cap {
+                                rows.push(SideBySideLine {
+                                    left_line_no: None,
+                                    right_line_no: Some(ri + 1),
+                                    left_text: None,
+                                    right_text: Some(right_lines[ri].to_string()),
+                                    status: "added".to_string(),
+                                });
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    SideBySideDiffResult {
+        left_label: left_label.to_string(),
+        right_label: right_label.to_string(),
+        added_lines,
+        removed_lines,
+        modified_lines,
+        unchanged_lines,
+        truncated,
+        rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +422,16 @@ mod tests {
         assert_eq!(diff.content_changed[0].path, "app/changed.txt");
         assert_eq!(diff.metadata_changed.len(), 1);
         assert_eq!(diff.metadata_changed[0].path, "system/app/same.txt");
+    }
+
+    #[test]
+    fn side_by_side_diff_pairs_unchanged_modified_added_and_removed() {
+        let left = "ro.a=1\nro.b=old\nro.c=gone\n";
+        let right = "ro.a=1\nro.b=new\nro.d=added\n";
+        let res = diff_text_side_by_side("stock", "work", left, right, 200);
+        assert_eq!(res.unchanged_lines, 1);
+        assert!(res.modified_lines >= 1 || (res.added_lines >= 1 && res.removed_lines >= 1));
+        assert!(res.rows.iter().any(|r| r.left_text.as_deref() == Some("ro.a=1") && r.status == "unchanged"));
+        assert!(res.rows.iter().any(|r| r.right_text.as_deref() == Some("ro.d=added")));
     }
 }

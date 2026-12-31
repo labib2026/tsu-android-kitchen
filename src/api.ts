@@ -6,18 +6,24 @@ import type {
   ApkFileInfo,
   ApkLabWorkspace,
   ApkToolStatus,
+  AuditableTextFile,
   AutoLabelPlan,
   BootFileRow,
   BootKernelReport,
   BootUnpackResult,
+  CheckpolicyWithFixes,
+  CilCompileWithFixes,
   DebloatResult,
   ElfDepsReport,
+  F2fsRepackOptions,
+  F2fsToolStatus,
   FaultLogReport,
   FstabRow,
   FstabToggleEdit,
   LogLine,
   MagiskBuildResult,
   MagiskModuleConfig,
+  McpAuditEntry,
   MetadataValidationReport,
   PartitionDiff,
   PortDiffReport,
@@ -32,6 +38,9 @@ import type {
   RomAuditReport,
   SamsungTarInspection,
   SamsungTarUnpackResult,
+  SelinuxValidateWithFixes,
+  SelinuxWorkspaceFiles,
+  SideBySideDiffResult,
   ExtractedSamsungEntry,
   FlashableZipConfig,
   FlashableZipResult,
@@ -190,6 +199,83 @@ export const api = {
     }),
   parseFaultLog: (logPath: string, maxItems = 25, includeSamples = true) =>
     invoke<FaultLogReport>("parse_fault_log_cmd", { logPath, maxItems, includeSamples }),
+  checkF2fsTools: () => invoke<F2fsToolStatus>("check_f2fs_tools_cmd"),
+  repackF2fs: (
+    slug: string,
+    partitionName: string,
+    dryRun: boolean,
+    options?: F2fsRepackOptions | null
+  ) =>
+    invoke<unknown>("repack_f2fs_cmd", {
+      slug,
+      partitionName,
+      dryRun,
+      options: options ?? null,
+    }),
+  getMcpAuditLog: (limit = 200) =>
+    invoke<McpAuditEntry[]>("get_mcp_audit_log_cmd", { limit }),
+  clearMcpAuditLog: () => invoke<void>("clear_mcp_audit_log_cmd"),
+  listAuditableTextFiles: (baseProject: string, donorProject?: string | null) =>
+    invoke<AuditableTextFile[]>("list_auditable_text_files_cmd", {
+      baseProject,
+      donorProject: donorProject ?? null,
+    }),
+  diffTextFiles: (
+    baseProject: string,
+    donorProject: string | null,
+    relPath: string,
+    maxRows = 1500
+  ) =>
+    invoke<SideBySideDiffResult>("diff_text_files_cmd", {
+      baseProject,
+      donorProject,
+      relPath,
+      maxRows,
+    }),
+  discoverSelinuxFiles: (slug: string) =>
+    invoke<SelinuxWorkspaceFiles>("discover_selinux_files_cmd", { slug }),
+  validateSelinuxContexts: (
+    sepolicyPath: string,
+    contextPaths: string[],
+    mode = "file_contexts",
+    allowEmpty = false
+  ) =>
+    invoke<SelinuxValidateWithFixes>("validate_selinux_contexts_cmd", {
+      sepolicyPath,
+      contextPaths,
+      mode,
+      allowEmpty,
+    }),
+  runCheckpolicy: (
+    slug: string,
+    action: string,
+    inputPath: string,
+    outputName: string,
+    policyVer = 30
+  ) =>
+    invoke<CheckpolicyWithFixes>("run_checkpolicy_cmd", {
+      slug,
+      action,
+      inputPath,
+      outputName,
+      policyVer,
+    }),
+  compileCilPolicy: (
+    slug: string,
+    cilPaths: string[],
+    outSepolicyName = "sepolicy",
+    outFcName = "file_contexts.compiled",
+    policyVer = 30,
+    disableNeverallow = false
+  ) =>
+    invoke<CilCompileWithFixes>("compile_cil_policy_cmd", {
+      slug,
+      cilPaths,
+      outSepolicyName,
+      outFcName,
+      policyVer,
+      disableNeverallow,
+    }),
   pickFile: async (title: string, extensions?: string[]): Promise<string | null> => {
     const res = await open({
       multiple: false,

@@ -89,15 +89,172 @@ export interface StockVerificationReport {
   files: StockFileStatus[];
 }
 
+export interface F2fsFeatureFlags {
+  raw: number;
+  ro: boolean;
+  encrypt: boolean;
+  verity: boolean;
+  compression: boolean;
+  casefold: boolean;
+  extra_attr: boolean;
+  project_quota: boolean;
+  quota_ino: boolean;
+  sb_chksum: boolean;
+  names: string[];
+}
+
+export interface F2fsSuperblockInfo {
+  major_ver: number;
+  minor_ver: number;
+  log_blocksize: number;
+  block_size: number;
+  block_count: number;
+  total_bytes: number;
+  volume_name: string;
+  uuid: string;
+  cp_payload: number;
+  features: F2fsFeatureFlags;
+}
+
+export interface F2fsToolStatus {
+  bin_dir: string;
+  mkfs_f2fs: boolean;
+  sload_f2fs: boolean;
+  fsck_f2fs: boolean;
+  dump_f2fs: boolean;
+  missing: string[];
+  expected_paths: string[];
+  unpack_ready: boolean;
+  repack_ready: boolean;
+}
+
+export interface F2fsRepackOptions {
+  target_size_bytes?: number | null;
+  label?: string | null;
+  sparse: boolean;
+  readonly: boolean;
+  compression: boolean;
+  casefold: boolean;
+}
+
 export interface WorkspacePartitionRow {
   name: string;
   source: string;
   size_bytes: number;
   kind: string;
+  inner_kind?: string | null;
   magic_hex: string;
+  f2fs_info?: F2fsSuperblockInfo | null;
   unpacked: boolean;
   has_fs_config: boolean;
   has_file_contexts: boolean;
+}
+
+export interface McpAuditEntry {
+  tool_name: string;
+  action: string;
+  target_path: string;
+  status: string;
+  timestamp: string;
+  read_only: boolean;
+  detail?: string | null;
+}
+
+export interface SideBySideLine {
+  left_line_no: number | null;
+  right_line_no: number | null;
+  left_text: string | null;
+  right_text: string | null;
+  status: "unchanged" | "added" | "removed" | "modified" | string;
+}
+
+export interface SideBySideDiffResult {
+  left_label: string;
+  right_label: string;
+  added_lines: number;
+  removed_lines: number;
+  modified_lines: number;
+  unchanged_lines: number;
+  truncated: boolean;
+  rows: SideBySideLine[];
+}
+
+export interface AuditableTextFile {
+  rel_path: string;
+  category: string;
+  has_left: boolean;
+  has_right: boolean;
+}
+
+export interface ContextDiagnostic {
+  file: string;
+  line: number | null;
+  severity: string;
+  message: string;
+}
+
+export interface ContextValidationResult {
+  ok: boolean;
+  exit_code: number;
+  mode: string;
+  diagnostics: ContextDiagnostic[];
+  stdout: string;
+  stderr: string;
+  command_args: string[];
+}
+
+export interface CheckpolicyResult {
+  ok: boolean;
+  exit_code: number;
+  output_path: string;
+  output_bytes: number;
+  magic_valid: boolean;
+  stdout: string;
+  stderr: string;
+  command_args: string[];
+}
+
+export interface CilCompileResult {
+  ok: boolean;
+  exit_code: number;
+  out_sepolicy: string;
+  out_fc: string;
+  sepolicy_bytes: number;
+  magic_valid: boolean;
+  stdout: string;
+  stderr: string;
+  command_args: string[];
+}
+
+export interface SelinuxFixSuggestion {
+  title: string;
+  target_kind: "cil" | "file_contexts" | string;
+  target_file: string | null;
+  line: number | null;
+  snippet: string;
+  explanation: string;
+}
+
+export interface SelinuxValidateWithFixes {
+  validation: ContextValidationResult;
+  fixes: SelinuxFixSuggestion[];
+}
+
+export interface CheckpolicyWithFixes {
+  result: CheckpolicyResult;
+  fixes: SelinuxFixSuggestion[];
+}
+
+export interface CilCompileWithFixes {
+  result: CilCompileResult;
+  fixes: SelinuxFixSuggestion[];
+}
+
+export interface SelinuxWorkspaceFiles {
+  sepolicy_files: string[];
+  context_files: string[];
+  cil_files: string[];
+  conf_files: string[];
 }
 
 export interface MetadataValidationReport {

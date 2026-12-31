@@ -1,5 +1,6 @@
 # Build & package caches
 /target/
+/src-tauri/target/
 /node_modules/
 /dist/
 /dist_bin/
@@ -24,11 +25,15 @@
 # Bundled Windows native binaries ship via GitHub Releases ZIP (keep Git history lean)
 /bin/
 
-# Temporary, lock-rotation, log, and environment files
+# Temporary, lock-rotation, log, audit, binary, and environment files
 *.prev
 *.prev.exe
 *.prev_*
+*.exe
+*.img
 *.log
+*.jsonl
+.tsu_mcp_audit.jsonl
 *.tmp
 .env
 .env.*
