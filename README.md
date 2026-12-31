@@ -1,4 +1,4 @@
-# TSU Android Kitchen `v1.0.0`
+# TSU Android Kitchen `v1.1.0`
 
 Clean-room, native Windows 11 Android ROM kitchen & MCP server built in **Rust + Tauri v2** — **zero WSL, zero Python runtime, zero MSYS2 runtime DLLs**. Offline-only, with strict read-only safety locks.
 
@@ -8,13 +8,15 @@ Clean-room, native Windows 11 Android ROM kitchen & MCP server built in **Rust +
 - **Native Rust VINTF Verifier (`check_vintf`):** Zero-dependency Android 10–16 VINTF checker supporting AIDL/HIDL/Stable-C native `<fqname>` (`@5.0/mediatek`), `<hal override="true">` disables, multi-level FCM `level >= target-level` upgrade merging, and Android 16 schema `version="9.0"` `optional` defaults.
 - **>4 GiB Dynamic `super.img` & Sparse Support:** Pure-Rust leading 4 MiB sparse LP metadata slice decoder (inspects 10 GiB sparse `super.img` in `< 0.5s` without unsparsing), `> 4 GiB` sparse structural/round-trip verifier, selective `lpunpack --slot=<N>`, and group-bounded offline `lpmake`.
 - **Multi-OEM Firmware & Legacy TWRP Support:** Streaming Samsung Odin `.tar.md5` (MD5 + LZ4 auto-decompress), OTA `payload.bin`, EROFS/EXT4 unpack/repack, `AVB0` `vbmeta` inspector & copy-only patcher, GKI v0–v4 `boot`/`init_boot`/`vendor_boot` IKCONFIG inspector, `classes*.dex` 4-byte ZIP Central Directory alignment checker/fixer, and native Rust TWRP split `.ext4.win000..` importer with virtualized POSIX metadata (`fs_config`, `file_contexts` from PAX `RHT.security.selinux`/`SCHILY.xattr.security.selinux`, `<part>_symlinks.json`, and `<part>_fix_symlinks.sh` — no Windows Admin symlinks required).
-- **32 Sandboxed MCP Tools (`tsu-mcp.exe`):** Official `rmcp` v3 stdio server for AI-assisted ROM auditing, diffing, SELinux/VINTF checks, and safe repacking.
+- **Pure-Rust F2FS Detection & Read/Write Adapter (`f2fs.rs`):** Zero-dependency magic detection (`0xF2F52010` at offset `1024`, including sparse-wrapped images) and superblock metadata parsing (`log_blocksize`, `block_count`, `volume_name`, `uuid`, `cp_payload`, and `RO`/`Compress`/`Verity`/`Encrypt`/`Casefold` flags), plus sandboxed `mkfs.f2fs.exe` / `sload.f2fs.exe` / `dump.f2fs.exe` / `fsck.f2fs.exe` wrappers with actionable missing-`bin/` and runtime DLL diagnostics.
+- **v1.1.0 Desktop GUI Upgrade:** Interactive horizontal **`super.img` Slot A/B & group layout bar chart** (byte/MiB hover tooltips, click-to-select), **Side-by-Side Diff Viewer** (`build.prop`, VINTF `manifest.xml`, `file_contexts`, `plat_sepolicy.cil`), **Interactive SELinux Rule Builder** (`checkfc` / `checkpolicy` with copyable `.cil` & `file_contexts` fix previews), and a collapsible live **MCP Activity & Audit Log Drawer** (bounded 200-entry `O_APPEND` JSONL feed).
+- **32 Sandboxed MCP Tools (`tsu-mcp.exe`):** Official `rmcp` v3 stdio server for AI-assisted ROM auditing, diffing, SELinux/VINTF checks, F2FS inspection/repack, and safe repacking — every call logged to the live audit drawer.
 
 ## Quick Start (Portable Release ZIP)
 
-1. Download and extract **`TSU-Android-Kitchen-v1.0.0-win64.zip`** anywhere on Windows 11 (no hardcoded drive letters required):
+1. Download and extract **`TSU-Android-Kitchen-v1.1.0-win64.zip`** anywhere on Windows 11 (no hardcoded drive letters required):
    ```text
-   TSU-Android-Kitchen-v1.0.0-win64/
+   TSU-Android-Kitchen-v1.1.0-win64/
    ├── tsu-android-kitchen.exe   # Tauri v2 desktop UI
    ├── tsu-mcp.exe               # Native Rust stdio MCP server (32 tools)
    ├── bin/                      # Bundled native binaries (23/23 verified)
@@ -32,10 +34,10 @@ Works with **Antigravity**, **Claude Desktop**, **Cursor**, and **VS Code**:
 {
   "mcpServers": {
     "tsu-android-kitchen": {
-      "command": "C:\\Path\\To\\TSU-Android-Kitchen-v1.0.0-win64\\tsu-mcp.exe",
+      "command": "C:\\Path\\To\\TSU-Android-Kitchen-v1.1.0-win64\\tsu-mcp.exe",
       "args": [],
       "env": {
-        "TSU_PROJECTS_DIR": "C:\\Path\\To\\TSU-Android-Kitchen-v1.0.0-win64\\projects",
+        "TSU_PROJECTS_DIR": "C:\\Path\\To\\TSU-Android-Kitchen-v1.1.0-win64\\projects",
         "TSU_BACKUP_ROOT": "C:\\Path\\To\\Your\\ROM-Backups"
       }
     }
