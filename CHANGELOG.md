@@ -2,6 +2,30 @@
 
 All notable changes to **TSU Android Kitchen** are documented in this file.
 
+## [1.3.1] - 2027-01-01
+
+### Added
+- **Google Platform-Tools `make_f2fs.exe` alias support (`f2fs.rs`):** `resolve_mkfs_f2fs_binary` accepts `make_f2fs.exe` alongside `mkfs.f2fs.exe` (preferring `mkfs.f2fs.exe` when both exist), surfaces the resolved binary in `F2fsToolStatus.mkfs_f2fs_binary`, and cleans Windows display paths.
+- **Dismissible F2FS warning banner (`PartitionsTab.tsx`):** Added close/hide (`X`) toggle persisted in `localStorage` (`tsu.f2fsBannerDismissed`) until clicking **Re-scan bin/**.
+- **Portable Windows F2FS bundle (Release ZIP):** Ships official Google Platform-Tools `37.0.3` `make_f2fs.exe` and MSYS2-compiled upstream `f2fs-tools v1.16.0` (`sload.f2fs.exe`, `fsck.f2fs.exe`, `dump.f2fs.exe` + `msys-2.0.dll`, `msys-lz4-1.dll`) with zero `adb.exe`/`fastboot.exe`.
+- **Test coverage expanded to 107 unit/smoke tests** (`0` failures, `0` warnings).
+
+## [1.3.0] - 2027-01-01
+
+### Added
+- **Offline Crash & Bootloop Log Analyzer (`crates/tsu-core/src/log_analyzer.rs`):** Bounded (`MAX_SCAN_LINES = 200_000`, `MAX_LINE_BYTES = 16 KiB`) UTF-8-lossy streaming parser detecting `pstore` (`console-ramoops*`), `last_kmsg`, `logcat`, `dmesg`, and `mixed` logs. Extracts and deduplicates `avc: denied`, linker/`.so` errors, `FATAL EXCEPTION`/SIGSEGV/Tombstone/ANR/Watchdog crashes, and mount/`init`/AVB/dm-verity/kernel panics, with preview-only `.cil` `allow` rules and workspace `file_contexts` matches.
+- **Pre-Flash Port Health Audit Pipeline (`crates/tsu-core/src/port_health.rs`):** Chains VINTF, static SELinux (`checkfc`), critical `build.prop` keys (`ro.treble.enabled`, `ro.vndk.version`, `ro.product.first_api_level`, `ro.crypto.state`), boot/`fstab.*`, F2FS superblocks, and `super.img` group capacity into a severity-ranked `PortHealthReport` (`CRITICAL_BOOTLOOP_RISK` / `WARNING` / `PASS`) with `SKIP` transparency and clean display paths.
+- **2 new read-only MCP tools (40 total):** `tsu_analyze_boot_log` and `tsu_run_port_health_audit` (both logged with `read_only: true` in `.tsu_mcp_audit.jsonl`).
+- **Port Health & Logs tab (`PortHealthTab.tsx`):** One-click audit dashboard, severity filter cards, expandable remediation rows, drag-drop/browse/paste log analyzer, filter chips, and copyable `.cil` preview rules.
+
+## [1.2.0] - 2026-12-31
+
+### Added
+- **Pure-Rust `boot` / `init_boot` / `vendor_boot` / `dtbo` engine (`crates/tsu-core/src/boot_repack.rs`):** Full offline `ANDROID!` v0–v4 (`boot`/`init_boot`) and `VNDRBOOT` v3–v4 (v4 `vendor_ramdisk_table` fragments + `bootconfig`) unpack/repack, separate v4 GKI `boot_signature` vs. 64-byte `AVBf` footer handling, FDT (`0xD00DFEED`) / DTBO (`0xD7B7AB1E`) splitting, `lz4_legacy`/`lz4_frame`/`gzip`/`xz`/raw CPIO codec support, Windows-safe `newc`/`crc` CPIO with `ramdisk_manifest.json`, preview-first `fstab.*` patcher, and LF-normalized `.rc` injector.
+- **6 new audited MCP tools (38 total):** `tsu_unpack_boot`, `tsu_repack_boot`, `tsu_preview_boot_fstab`, `tsu_patch_boot_fstab`, `tsu_inject_boot_rc`, `tsu_extract_dtb`.
+- **Upgraded Boot Lab UI (`BootLabTab.tsx`):** Header & Repack, v4 fragment selector, Ramdisk Tree, `fstab.*` Patcher with inline side-by-side diff, and `.rc` Injector.
+- **Polish:** Myers/patience diff fallback for large `.cil` files (`diff_engine.rs`), `clean_display_path` stripping `\\?\` prefixes, and Windows-gated `crates/tsu-mcp/build.rs` embedding PE `ProductVersion` on `tsu-mcp.exe`.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added
