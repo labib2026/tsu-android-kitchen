@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { FolderKanban, Layers, Cpu, GitCompare, Scissors, Terminal, ShieldCheck, FileSliders, RefreshCw, PackagePlus, FileArchive, HardDrive, ShieldPlus, Network } from "lucide-react";
+import { FolderKanban, Layers, Cpu, GitCompare, Scissors, Terminal, ShieldCheck, FileSliders, RefreshCw, PackagePlus, FileArchive, HardDrive, ShieldPlus, Network, Activity } from "lucide-react";
 import pkg from "../package.json";
 import { api } from "./api";
 import type { LogLine, ProjectSummary, ToolManifest } from "./types";
@@ -15,10 +15,11 @@ import { ApkLabTab } from "./components/ApkLabTab";
 import { BuildZipTab } from "./components/BuildZipTab";
 import { MagiskTab } from "./components/MagiskTab";
 import { VisualTreeTab } from "./components/VisualTreeTab";
+import { PortHealthTab } from "./components/PortHealthTab";
 import { ToolsLogTab } from "./components/ToolsLogTab";
 import { McpAuditDrawer, McpAuditToggleButton } from "./components/McpAuditDrawer";
 
-type TabId = "projects" | "partitions" | "super" | "props" | "apklab" | "boot" | "diff" | "tree" | "debloat" | "magisk" | "zip" | "tools";
+type TabId = "projects" | "partitions" | "super" | "props" | "apklab" | "boot" | "diff" | "tree" | "health" | "debloat" | "magisk" | "zip" | "tools";
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("projects");
@@ -80,6 +81,7 @@ export default function App() {
     { id: "boot", label: "Boot Lab", icon: <Cpu className="w-4 h-4" /> },
     { id: "diff", label: "Compare / Diff", icon: <GitCompare className="w-4 h-4" /> },
     { id: "tree", label: "Visual Tree", icon: <Network className="w-4 h-4" /> },
+    { id: "health", label: "Port Health & Logs", icon: <Activity className="w-4 h-4" /> },
     { id: "debloat", label: "Scripts / Debloat", icon: <Scissors className="w-4 h-4" /> },
     { id: "magisk", label: "Magisk Module", icon: <ShieldPlus className="w-4 h-4" /> },
     { id: "zip", label: "Build Zip", icon: <PackagePlus className="w-4 h-4" /> },
@@ -207,6 +209,7 @@ export default function App() {
           {tab === "boot" && <BootLabTab activeSlug={activeSlug} pushLog={pushLog} />}
           {tab === "diff" && <DiffTab activeSlug={activeSlug} projects={projects} pushLog={pushLog} />}
           {tab === "tree" && <VisualTreeTab pushLog={pushLog} />}
+          {tab === "health" && <PortHealthTab activeSlug={activeSlug} pushLog={pushLog} />}
           {tab === "debloat" && <DebloatTab activeSlug={activeSlug} pushLog={pushLog} />}
           {tab === "magisk" && <MagiskTab activeSlug={activeSlug} pushLog={pushLog} />}
           {tab === "zip" && <BuildZipTab activeSlug={activeSlug} pushLog={pushLog} />}

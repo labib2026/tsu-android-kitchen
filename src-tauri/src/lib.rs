@@ -40,6 +40,9 @@ use tsu_core::f2fs::{
     F2fsSuperblockInfo, F2fsToolStatus,
 };
 use tsu_core::fault_log::{parse_fault_log as core_parse_fault_log, FaultLogReport};
+use tsu_core::log_analyzer::{
+    analyze_log_for_project as core_analyze_log_for_project, BootLogAnalysisReport,
+};
 use tsu_core::magisk_builder::{
     build_magisk_module as core_build_magisk_module, MagiskBuildResult, MagiskModuleConfig,
 };
@@ -60,6 +63,9 @@ use tsu_core::metadata::{
 use tsu_core::port_diff::{
     diff_projects as core_diff_projects, list_common_partitions as core_list_common_partitions,
     PortDiffReport, PortDiffScope,
+};
+use tsu_core::port_health::{
+    run_port_health_audit as core_run_port_health_audit, PortHealthReport,
 };
 use tsu_core::project_manager::{
     ensure_inside_root, resolve_backup_root, validate_filename, validate_slug, ProjectManager,
@@ -1880,6 +1886,65 @@ fn read_ramdisk_manifest_cmd(
 }
 
 #[tauri::command]
+fn analyze_boot_log_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    log_path: Option<String>,
+    raw_text: Option<String>,
+    project_slug: Option<String>,
+) -> Result<BootLogAnalysisReport, String> {
+    let p_buf = log_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let report = core_analyze_log_for_project(
+        &state.pm,
+        project_slug.as_deref(),
+        p_buf.as_deref(),
+        raw_text.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Analyzed {:?} log ({} lines): {} AVC, {} linker, {} crash, {} mount/panic",
+            report.detected_kind,
+            report.total_lines_scanned,
+            report.counts.avc_unique,
+            report.counts.linker_unique,
+            report.counts.runtime_unique,
+            report.counts.boot_panic_unique
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+async fn run_port_health_audit_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_slug: String,
+) -> Result<PortHealthReport, String> {
+    let report = core_run_port_health_audit(&state.pm, &state.bin_mgr, &project_slug)
+        .await
+        .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Port Health Audit ({}): {:?} ({} critical, {} warning, {} pass, {} skipped)",
+            project_slug,
+            report.verdict,
+            report.counts.critical,
+            report.counts.warning,
+            report.counts.pass,
+            report.counts.skipped
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
 fn build_magisk_module_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1989,6 +2054,8 @@ pub fn run() {
             patch_boot_fstab_cmd,
             inject_boot_rc_cmd,
             read_ramdisk_manifest_cmd,
+            analyze_boot_log_cmd,
+            run_port_health_audit_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TSU Android Kitchen");

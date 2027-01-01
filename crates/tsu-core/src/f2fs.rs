@@ -12,7 +12,7 @@ use crate::error::{TsuError, TsuResult};
 use crate::metadata::{
     parse_file_contexts, parse_fs_config, validate_partition_metadata,
 };
-use crate::project_manager::{ensure_inside_root, validate_filename};
+use crate::project_manager::{clean_display_path, ensure_inside_root, validate_filename};
 use crate::unpack_repack::{
     inspect_image, raw_to_sparse, sparse_to_raw, to_forward_slash_path, ImageKind,
     PartitionRepackResult, PartitionUnpackResult, SPARSE_HEADER_MAGIC,
@@ -132,6 +132,7 @@ pub struct F2fsSuperblockInfo {
 pub struct F2fsToolStatus {
     pub bin_dir: String,
     pub mkfs_f2fs: bool,
+    pub mkfs_f2fs_binary: Option<String>,
     pub sload_f2fs: bool,
     pub fsck_f2fs: bool,
     pub dump_f2fs: bool,
@@ -333,31 +334,49 @@ pub fn inspect_f2fs_file(path: &Path) -> TsuResult<Option<F2fsSuperblockInfo>> {
     Ok(parse_f2fs_superblock(&head))
 }
 
+/// Resolves the F2FS formatter binary in `bin/`, accepting either `mkfs.f2fs.exe`
+/// or Google Platform-Tools' `make_f2fs.exe` alias (preferring `mkfs.f2fs.exe` if both exist).
+pub fn resolve_mkfs_f2fs_binary(bin_mgr: &BinManager) -> Option<&'static str> {
+    if bin_mgr.has_binary("mkfs.f2fs.exe") {
+        Some("mkfs.f2fs.exe")
+    } else if bin_mgr.has_binary("make_f2fs.exe") {
+        Some("make_f2fs.exe")
+    } else {
+        None
+    }
+}
+
 /// Checks `bin/` for bundled F2FS Windows tools without mutating `bin/manifest.json`.
 pub fn check_f2fs_tools(bin_mgr: &BinManager) -> F2fsToolStatus {
-    let mkfs_f2fs = bin_mgr.has_binary("mkfs.f2fs.exe");
+    let mkfs_resolved = resolve_mkfs_f2fs_binary(bin_mgr);
+    let mkfs_f2fs = mkfs_resolved.is_some();
     let sload_f2fs = bin_mgr.has_binary("sload.f2fs.exe");
     let fsck_f2fs = bin_mgr.has_binary("fsck.f2fs.exe");
     let dump_f2fs = bin_mgr.has_binary("dump.f2fs.exe");
 
     let mut missing = Vec::new();
-    let mut expected_paths = Vec::new();
+    let mut expected_paths = vec![
+        clean_display_path(&bin_mgr.bin_dir().join("mkfs.f2fs.exe")),
+        clean_display_path(&bin_mgr.bin_dir().join("make_f2fs.exe")),
+    ];
+    if !mkfs_f2fs {
+        missing.push("mkfs.f2fs.exe".to_string());
+    }
     for (present, name) in [
-        (mkfs_f2fs, "mkfs.f2fs.exe"),
         (sload_f2fs, "sload.f2fs.exe"),
         (fsck_f2fs, "fsck.f2fs.exe"),
         (dump_f2fs, "dump.f2fs.exe"),
     ] {
-        let expected = bin_mgr.bin_dir().join(name).display().to_string();
-        expected_paths.push(expected);
+        expected_paths.push(clean_display_path(&bin_mgr.bin_dir().join(name)));
         if !present {
             missing.push(name.to_string());
         }
     }
 
     F2fsToolStatus {
-        bin_dir: bin_mgr.bin_dir().display().to_string(),
+        bin_dir: clean_display_path(bin_mgr.bin_dir()),
         mkfs_f2fs,
+        mkfs_f2fs_binary: mkfs_resolved.map(str::to_string),
         sload_f2fs,
         fsck_f2fs,
         dump_f2fs,
@@ -784,18 +803,19 @@ pub async fn repack_f2fs_partition(
         });
     }
 
-    if !bin_mgr.has_binary("mkfs.f2fs.exe") {
-        let expected = bin_mgr.bin_dir().join("mkfs.f2fs.exe");
+    let Some(mkfs_bin) = resolve_mkfs_f2fs_binary(bin_mgr) else {
+        let expected = clean_display_path(&bin_mgr.bin_dir().join("mkfs.f2fs.exe"));
+        let alias = clean_display_path(&bin_mgr.bin_dir().join("make_f2fs.exe"));
         return Err(TsuError::ExternalBinaryRequired(format!(
-            "F2FS repack requires mkfs.f2fs.exe — place it at '{}'",
-            expected.display()
+            "F2FS repack requires mkfs.f2fs.exe (or make_f2fs.exe) — place it at '{}' or '{}'",
+            expected, alias
         )));
-    }
+    };
     if !bin_mgr.has_binary("sload.f2fs.exe") {
-        let expected = bin_mgr.bin_dir().join("sload.f2fs.exe");
+        let expected = clean_display_path(&bin_mgr.bin_dir().join("sload.f2fs.exe"));
         return Err(TsuError::ExternalBinaryRequired(format!(
             "F2FS repack requires sload.f2fs.exe — place it at '{}'",
-            expected.display()
+            expected
         )));
     }
 
@@ -861,11 +881,11 @@ pub async fn repack_f2fs_partition(
     // Format raw image first (sload.f2fs populates raw image; sparse conversion happens after if requested)
     let mkfs_args = build_mkfs_f2fs_args(&raw_out_img, label, false, opts.readonly, &extra_features);
     let mkfs_out = bin_mgr
-        .run_command("mkfs.f2fs.exe", &mkfs_args, None, log_tx.clone(), cancel.clone())
+        .run_command(mkfs_bin, &mkfs_args, None, log_tx.clone(), cancel.clone())
         .await?;
     if mkfs_out.exit_code != 0 {
         return Err(format_f2fs_process_error(
-            "mkfs.f2fs.exe",
+            mkfs_bin,
             mkfs_out.exit_code,
             &mkfs_out.stderr,
             bin_mgr.bin_dir(),
@@ -1172,5 +1192,32 @@ mod tests {
         assert_eq!(sload_s[4], "-s");
         assert_eq!(sload_s[6], "-t");
         assert_eq!(sload_s[7], "/vendor");
+    }
+
+    #[test]
+    fn tdd_accepts_make_f2fs_alias_and_prefers_mkfs_f2fs_when_both_present() {
+        let tmp = tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mgr = BinManager::new(bin_dir.clone());
+
+        // 1. Only make_f2fs.exe + sload.f2fs.exe present -> repack_ready = true
+        std::fs::write(bin_dir.join("make_f2fs.exe"), b"MZ").unwrap();
+        std::fs::write(bin_dir.join("sload.f2fs.exe"), b"MZ").unwrap();
+        let st_alias = check_f2fs_tools(&mgr);
+        assert!(st_alias.mkfs_f2fs, "make_f2fs.exe should satisfy mkfs_f2fs");
+        assert_eq!(st_alias.mkfs_f2fs_binary.as_deref(), Some("make_f2fs.exe"));
+        assert!(st_alias.repack_ready, "make_f2fs.exe + sload.f2fs.exe should be repack_ready");
+        assert!(
+            !st_alias.missing.iter().any(|m| m.contains("mkfs.f2fs.exe")),
+            "mkfs.f2fs should not be listed missing when make_f2fs.exe is present: {:?}",
+            st_alias.missing
+        );
+
+        // 2. Both mkfs.f2fs.exe and make_f2fs.exe present -> prefers mkfs.f2fs.exe
+        std::fs::write(bin_dir.join("mkfs.f2fs.exe"), b"MZ").unwrap();
+        let st_both = check_f2fs_tools(&mgr);
+        assert!(st_both.mkfs_f2fs);
+        assert_eq!(st_both.mkfs_f2fs_binary.as_deref(), Some("mkfs.f2fs.exe"));
     }
 }

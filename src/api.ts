@@ -11,6 +11,7 @@ import type {
   BootFileRow,
   BootInspectSummary,
   BootKernelReport,
+  BootLogAnalysisReport,
   BootRepackOptions,
   BootRepackV2Result,
   BootUnpackResult,
@@ -35,6 +36,7 @@ import type {
   PartitionDiff,
   PortDiffReport,
   PortDiffScope,
+  PortHealthReport,
   ProjectMeta,
   ProjectSummary,
   PropDiff,
@@ -351,6 +353,18 @@ export const api = {
       workName,
       fragmentFolder: fragmentFolder ?? null,
     }),
+  analyzeBootLog: (
+    logPath?: string | null,
+    rawText?: string | null,
+    projectSlug?: string | null
+  ) =>
+    invoke<BootLogAnalysisReport>("analyze_boot_log_cmd", {
+      logPath: logPath ?? null,
+      rawText: rawText ?? null,
+      projectSlug: projectSlug ?? null,
+    }),
+  runPortHealthAudit: (projectSlug: string) =>
+    invoke<PortHealthReport>("run_port_health_audit_cmd", { projectSlug }),
   pickFile: async (title: string, extensions?: string[]): Promise<string | null> => {
     const res = await open({
       multiple: false,

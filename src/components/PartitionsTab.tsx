@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   FolderOpen,
   Database,
+  X,
 } from "lucide-react";
 import { api, fmtBytes } from "../api";
 import type {
@@ -47,6 +48,13 @@ const F2FS_CHIPS: Array<{
 export const PartitionsTab: React.FC<Props> = ({ activeSlug, pushLog }) => {
   const [rows, setRows] = useState<WorkspacePartitionRow[]>([]);
   const [f2fsTools, setF2fsTools] = useState<F2fsToolStatus | null>(null);
+  const [f2fsBannerDismissed, setF2fsBannerDismissed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("tsu.f2fsBannerDismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedRow, setSelectedRow] = useState<WorkspacePartitionRow | null>(null);
   const [rightTab, setRightTab] = useState<RightTab>("gate");
@@ -250,12 +258,31 @@ export const PartitionsTab: React.FC<Props> = ({ activeSlug, pushLog }) => {
     );
   }
 
+  const dismissF2fsBanner = () => {
+    setF2fsBannerDismissed(true);
+    try {
+      window.localStorage.setItem("tsu.f2fsBannerDismissed", "1");
+    } catch {
+      // ignore storage quota/privacy mode
+    }
+  };
+
+  const rescanF2fsBin = () => {
+    setF2fsBannerDismissed(false);
+    try {
+      window.localStorage.removeItem("tsu.f2fsBannerDismissed");
+    } catch {
+      // ignore
+    }
+    refresh();
+  };
+
   const missingF2fsCore = f2fsTools && (!f2fsTools.mkfs_f2fs || !f2fsTools.sload_f2fs);
 
   return (
     <div className="flex flex-col gap-2.5 h-full min-h-0">
-      {/* Inline non-blocking F2FS tools warning banner */}
-      {missingF2fsCore && (
+      {/* Inline non-blocking, dismissible F2FS tools warning banner */}
+      {missingF2fsCore && !f2fsBannerDismissed && (
         <div className="shrink-0 bg-amber-950/30 border border-amber-800/70 rounded px-3 py-2 flex items-start justify-between gap-3 text-[11px]">
           <div className="flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -265,7 +292,8 @@ export const PartitionsTab: React.FC<Props> = ({ activeSlug, pushLog }) => {
               </div>
               <div className="text-slate-300">
                 Pure-Rust F2FS detection &amp; superblock inspection are active. To unpack/repack F2FS images, drop Windows{" "}
-                <code className="font-mono text-amber-200">mkfs.f2fs.exe</code> and{" "}
+                <code className="font-mono text-amber-200">mkfs.f2fs.exe</code> (or{" "}
+                <code className="font-mono text-amber-200">make_f2fs.exe</code>) and{" "}
                 <code className="font-mono text-amber-200">sload.f2fs.exe</code> (plus optional{" "}
                 <code className="font-mono text-slate-300">dump.f2fs.exe</code> /{" "}
                 <code className="font-mono text-slate-300">fsck.f2fs.exe</code> &amp; runtime DLLs) into{" "}
@@ -273,12 +301,22 @@ export const PartitionsTab: React.FC<Props> = ({ activeSlug, pushLog }) => {
               </div>
             </div>
           </div>
-          <button
-            onClick={refresh}
-            className="shrink-0 text-[10px] font-mono px-2 py-1 rounded bg-[#18202a] hover:bg-[#222d3b] border border-amber-800/70 text-amber-200"
-          >
-            Re-scan bin/
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={rescanF2fsBin}
+              className="text-[10px] font-mono px-2 py-1 rounded bg-[#18202a] hover:bg-[#222d3b] border border-amber-800/70 text-amber-200"
+            >
+              Re-scan bin/
+            </button>
+            <button
+              onClick={dismissF2fsBanner}
+              title="Hide F2FS banner until Re-scan bin/"
+              aria-label="Hide F2FS banner"
+              className="p-1 rounded bg-[#18202a] hover:bg-[#222d3b] border border-amber-800/50 text-amber-300/80 hover:text-amber-100"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -617,10 +655,18 @@ export const PartitionsTab: React.FC<Props> = ({ activeSlug, pushLog }) => {
 
               {f2fsTools && (
                 <div className="bg-[#0b0f14] border border-[#263241] rounded p-2.5 space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-200">F2FS Tooling Status (bin/)</div>
+                  <div className="flex items-center justify-between">
+                    <div className="text-[11px] font-semibold text-slate-200">F2FS Tooling Status (bin/)</div>
+                    <button
+                      onClick={rescanF2fsBin}
+                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#18202a] hover:bg-[#222d3b] border border-[#263241] text-slate-300"
+                    >
+                      Re-scan bin/
+                    </button>
+                  </div>
                   <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
                     {[
-                      ["mkfs.f2fs.exe", f2fsTools.mkfs_f2fs],
+                      [f2fsTools.mkfs_f2fs_binary ?? "mkfs.f2fs / make_f2fs", f2fsTools.mkfs_f2fs],
                       ["sload.f2fs.exe", f2fsTools.sload_f2fs],
                       ["fsck.f2fs.exe", f2fsTools.fsck_f2fs],
                       ["dump.f2fs.exe", f2fsTools.dump_f2fs],

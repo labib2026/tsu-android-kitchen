@@ -26,9 +26,11 @@ use tsu_core::diff_engine::diff_trees;
 use tsu_core::elf_deps::check_elf_deps;
 use tsu_core::f2fs::{repack_f2fs_partition, F2fsRepackOptions};
 use tsu_core::fault_log::parse_fault_log;
+use tsu_core::log_analyzer::analyze_log_for_project;
 use tsu_core::magisk_builder::{build_magisk_module, MagiskModuleConfig, MagiskOverlayFile};
 use tsu_core::mcp_audit::{append_audit_entry, McpAuditEntry};
 use tsu_core::port_diff::{diff_projects, PortDiffScope};
+use tsu_core::port_health::run_port_health_audit;
 use tsu_core::metadata::{
     auto_label_metadata, parse_file_contexts, parse_fs_config, serialize_file_contexts,
     serialize_fs_config, validate_partition_metadata,
@@ -478,6 +480,22 @@ struct ExtractDtbParams {
     image_path: String,
     #[schemars(description = "Optional subfolder name under projects/<project>/work/boot/ (default: 'extracted_dtb')")]
     output_subdir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AnalyzeBootLogParams {
+    #[schemars(description = "Optional absolute path to a local offline log file (.txt/.log/dmesg/last_kmsg/console-ramoops) inside projects/ or TSU_BACKUP_ROOT")]
+    log_path: Option<String>,
+    #[schemars(description = "Optional raw log text (logcat, dmesg, last_kmsg, or pstore) when analyzing inline text instead of a file path")]
+    raw_text: Option<String>,
+    #[schemars(description = "Optional active project slug used to match workspace file_contexts and generate preview .cil allow rules")]
+    project_slug: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PortHealthAuditParams {
+    #[schemars(description = "Active project slug under the configured projects directory to audit across VINTF, SELinux, build.prop, boot/fstab, F2FS, and super.img")]
+    project_slug: String,
 }
 
 #[derive(Clone)]
@@ -1820,6 +1838,56 @@ impl TsuMcpServer {
             Self::json_ok(&out)
         })();
         self.record_audit("tsu_extract_dtb", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Read-only offline crash/bootloop log analyzer for logcat, dmesg, last_kmsg, and pstore files or raw text. Deduplicates avc: denied, linker/.so errors, fatal/ANR crashes, and mount/kernel panics, and emits preview-only .cil allow candidates plus workspace file_contexts matches.")]
+    async fn tsu_analyze_boot_log(
+        &self,
+        Parameters(params): Parameters<AnalyzeBootLogParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = params
+            .log_path
+            .clone()
+            .unwrap_or_else(|| {
+                params
+                    .project_slug
+                    .as_deref()
+                    .map(|s| format!("inline:{s}"))
+                    .unwrap_or_else(|| "inline".to_string())
+            });
+        let res = (|| {
+            let safe_path = match params.log_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => Some(self.validate_read_path(p)?),
+                None => None,
+            };
+            let report = analyze_log_for_project(
+                &self.pm,
+                params.project_slug.as_deref(),
+                safe_path.as_deref(),
+                params.raw_text.as_deref(),
+            )
+            .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&report)
+        })();
+        self.record_audit("tsu_analyze_boot_log", "read", target, true, &res);
+        res
+    }
+
+    #[tool(description = "Read-only Pre-Flash Port Health Audit Pipeline chaining VINTF, SELinux (checkfc), build.prop critical keys, boot/fstab AVB/encryption checks, F2FS superblock features, and super.img group capacity into one severity-ranked report.")]
+    async fn tsu_run_port_health_audit(
+        &self,
+        Parameters(params): Parameters<PortHealthAuditParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = params.project_slug.clone();
+        let res = async {
+            let report = run_port_health_audit(&self.pm, &self.bin_mgr, &params.project_slug)
+                .await
+                .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&report)
+        }
+        .await;
+        self.record_audit("tsu_run_port_health_audit", "verified", target, true, &res);
         res
     }
 }

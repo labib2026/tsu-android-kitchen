@@ -119,6 +119,7 @@ export interface F2fsSuperblockInfo {
 export interface F2fsToolStatus {
   bin_dir: string;
   mkfs_f2fs: boolean;
+  mkfs_f2fs_binary: string | null;
   sload_f2fs: boolean;
   fsck_f2fs: boolean;
   dump_f2fs: boolean;
@@ -1138,4 +1139,125 @@ export interface FaultLogReport {
   linker_errors: LinkerErrorEntry[];
   anrs: AnrEntry[];
   kernel_panics: KernelPanicEntry[];
+}
+
+// =============================================================================
+// v1.3.0: Offline Crash/Bootloop Log Analyzer & Pre-Flash Port Health Audit
+// =============================================================================
+
+export type LogKind = "logcat" | "dmesg" | "last_kmsg" | "pstore" | "mixed" | "unknown";
+
+export interface FileContextMatch {
+  file: string;
+  line: number;
+  content: string;
+}
+
+export interface AvcDenialSummary {
+  scontext: string;
+  tcontext: string;
+  tclass: string;
+  perms: string[];
+  count: number;
+  first_line: number;
+  last_line: number;
+  comm: string | null;
+  name: string | null;
+  path: string | null;
+  dev: string | null;
+  permissive: boolean | null;
+  sample_line: string;
+  candidate_cil_rule: string;
+  matched_file_contexts: FileContextMatch[];
+}
+
+export interface LinkerIssue {
+  line: number;
+  kind: string;
+  binary: string | null;
+  missing_ref: string | null;
+  detail: string;
+  count: number;
+  first_line: number;
+  last_line: number;
+}
+
+export interface RuntimeCrashIssue {
+  line: number;
+  kind: string;
+  process: string | null;
+  signal_or_exception: string;
+  detail: string;
+  count: number;
+  first_line: number;
+  last_line: number;
+}
+
+export interface BootMountPanicIssue {
+  line: number;
+  kind: string;
+  detail: string;
+  count: number;
+  first_line: number;
+  last_line: number;
+}
+
+export interface CilPreviewCandidate {
+  title: string;
+  preview_only: boolean;
+  rule: string;
+  explanation: string;
+  hit_count: number;
+}
+
+export interface LogAnalysisCounts {
+  avc_raw_hits: number;
+  avc_unique: number;
+  linker_raw_hits: number;
+  linker_unique: number;
+  runtime_raw_hits: number;
+  runtime_unique: number;
+  boot_panic_raw_hits: number;
+  boot_panic_unique: number;
+}
+
+export interface BootLogAnalysisReport {
+  source: string;
+  detected_kind: LogKind;
+  total_lines_scanned: number;
+  truncated: boolean;
+  counts: LogAnalysisCounts;
+  avc_denials: AvcDenialSummary[];
+  linker_errors: LinkerIssue[];
+  runtime_crashes: RuntimeCrashIssue[];
+  boot_mount_panics: BootMountPanicIssue[];
+  cil_preview_candidates: CilPreviewCandidate[];
+  preview_notice: string;
+}
+
+export type HealthSeverity = "CRITICAL" | "WARNING" | "PASS" | "SKIP";
+export type PortHealthVerdict = "CRITICAL_BOOTLOOP_RISK" | "WARNING" | "PASS";
+
+export interface PortHealthCounts {
+  critical: number;
+  warning: number;
+  pass: number;
+  skipped: number;
+}
+
+export interface PortHealthFinding {
+  check_id: string;
+  category: string;
+  severity: HealthSeverity;
+  summary: string;
+  target_path: string | null;
+  remediation: string;
+}
+
+export interface PortHealthReport {
+  project_slug: string;
+  verdict: PortHealthVerdict;
+  counts: PortHealthCounts;
+  findings: PortHealthFinding[];
+  generated_at: string;
 }
