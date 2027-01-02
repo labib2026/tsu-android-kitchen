@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{mpsc, watch};
 
+use tsu_core::apex::{
+    extract_apex_to_workspace as core_extract_apex_to_workspace,
+    scan_apex_modules as core_scan_apex_modules, ApexExtractResult, ApexScanReport,
+};
 use tsu_core::apk_lab::{
     check_apk_tools as core_check_apk_tools, decompile_apk as core_decompile_apk,
     install_framework as core_install_framework, list_apk_lab_workspace as core_list_apk_lab,
@@ -34,6 +38,7 @@ use tsu_core::boot_repack::{
     RamdiskManifest, RcInjectResult,
 };
 use tsu_core::diff_engine::{diff_text_side_by_side, diff_trees, PartitionDiff, SideBySideDiffResult};
+use tsu_core::elf_audit::{audit_project_elf_deps as core_audit_project_elf_deps, ElfAuditReport};
 use tsu_core::elf_deps::{check_elf_deps as core_check_elf_deps, ElfDepsReport};
 use tsu_core::f2fs::{
     check_f2fs_tools as core_check_f2fs_tools, repack_f2fs_partition, F2fsRepackOptions,
@@ -1945,6 +1950,81 @@ async fn run_port_health_audit_cmd(
 }
 
 #[tauri::command]
+fn inspect_apex_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+    project_slug: Option<String>,
+) -> Result<ApexScanReport, String> {
+    let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let slug = project_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Select a project or provide a .apex/.capex path".to_string())?;
+            validate_slug(slug).map_err(|e| e.to_string())?;
+            state.pm.project_dir(slug).map_err(|e| e.to_string())?
+        }
+    };
+    let report = core_scan_apex_modules(&target).map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Scanned APEX modules: {} total ({} .apex, {} .capex, {} errors)",
+            report.total_modules, report.apex_count, report.capex_count, report.error_count
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+fn extract_apex_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_slug: String,
+    apex_path: String,
+) -> Result<ApexExtractResult, String> {
+    let res = core_extract_apex_to_workspace(&state.pm, &project_slug, Path::new(&apex_path))
+        .map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "Extracted {:?} '{}' v{} ({} files, payload_fs={}) -> {}",
+            res.format,
+            res.module_name,
+            res.version,
+            res.extracted_files.len(),
+            res.payload_fs,
+            res.output_dir
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn audit_elf_deps_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_slug: String,
+) -> Result<ElfAuditReport, String> {
+    let report = core_audit_project_elf_deps(&state.pm, &project_slug).map_err(|e| e.to_string())?;
+    emit_sys(
+        &app,
+        format!(
+            "ELF/VNDK Audit ({}): {} binaries, {} missing .so, {} ABI mismatch, {} VNDK warnings",
+            project_slug,
+            report.counts.scanned_binaries,
+            report.counts.critical_missing_so,
+            report.counts.critical_abi_mismatch,
+            report.counts.warning_vndk_boundary
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
 fn build_magisk_module_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2056,6 +2136,9 @@ pub fn run() {
             read_ramdisk_manifest_cmd,
             analyze_boot_log_cmd,
             run_port_health_audit_cmd,
+            inspect_apex_cmd,
+            extract_apex_cmd,
+            audit_elf_deps_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TSU Android Kitchen");

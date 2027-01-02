@@ -1261,3 +1261,83 @@ export interface PortHealthReport {
   findings: PortHealthFinding[];
   generated_at: string;
 }
+
+// =============================================================================
+// v1.4.0: APEX/.capex Inspector & Flattener + ELF/VNDK Dependency Auditor
+// =============================================================================
+
+export type ApexFormat = "apex" | "capex";
+
+export interface ApexModuleInfo {
+  path: string;
+  partition: string | null;
+  filename: string;
+  name: string;
+  version: number;
+  format: ApexFormat;
+  compressed: boolean;
+  payload_fs: string;
+  has_manifest_pb: boolean;
+  has_manifest_json: boolean;
+  has_pubkey: boolean;
+  has_android_manifest: boolean;
+  container_size_bytes: number;
+  payload_size_bytes: number;
+  entries_count: number;
+  parse_error: string | null;
+}
+
+export interface ApexScanReport {
+  target_path: string;
+  total_modules: number;
+  apex_count: number;
+  capex_count: number;
+  error_count: number;
+  modules: ApexModuleInfo[];
+}
+
+export interface ApexExtractResult {
+  source_path: string;
+  module_name: string;
+  version: number;
+  format: ApexFormat;
+  output_dir: string;
+  index_json_path: string;
+  payload_img_path: string | null;
+  payload_fs: string;
+  extracted_files: string[];
+  total_extracted_bytes: number;
+  payload_unpack_note: string;
+}
+
+export type ElfAuditSeverity = "CRITICAL" | "WARNING";
+
+export interface ElfAuditFinding {
+  severity: ElfAuditSeverity;
+  kind: string;
+  binary_path: string;
+  binary_partition: string;
+  binary_abi: string;
+  dependency: string;
+  detail: string;
+  remediation: string;
+}
+
+export interface ElfAuditCounts {
+  scanned_binaries: number;
+  indexed_libraries_32: number;
+  indexed_libraries_64: number;
+  critical_missing_so: number;
+  critical_abi_mismatch: number;
+  warning_vndk_boundary: number;
+  warning_other: number;
+  truncated: boolean;
+}
+
+export interface ElfAuditReport {
+  workspace_root: string;
+  linker_config_files: string[];
+  allowlisted_llndk_count: number;
+  counts: ElfAuditCounts;
+  findings: ElfAuditFinding[];
+}

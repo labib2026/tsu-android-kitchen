@@ -2,6 +2,16 @@
 
 All notable changes to **TSU Android Kitchen** are documented in this file.
 
+## [1.4.0] - 2027-01-02
+
+### Added
+- **Pure-Rust APEX & `.capex` Module Handling (`crates/tsu-core/src/apex.rs`):** Scans `apex/` across extracted partitions (`system`, `system_ext`, `product`, `vendor`), decodes `apex_manifest.pb` (`name` + `version`) via minimal protobuf wire decoding with `apex_manifest.json` fallback, detects payload FS magic (`ext4`/`erofs`/`f2fs`/`sparse`), and extracts/flattens `.capex` (`original_apex`) safely into `projects/<slug>/work/apex_extracted/<module_name>/` with `apex_index.json`, Zip-Slip/symlink blocking, and streaming byte caps (`512 MiB`/entry, `1 GiB`/total).
+- **Pure-Rust ELF32/ELF64 & VNDK Dependency Auditor (`crates/tsu-core/src/elf_audit.rs`):** Parses LE/BE headers and `PT_DYNAMIC`/`SHT_DYNAMIC` (including stripped binaries resolved via `PT_LOAD` vaddr-to-offset), extracts `DT_NEEDED`/`DT_SONAME`/`DT_RUNPATH`/`DT_RPATH` and bounded `.dynsym` `UND` counts, indexes `.so` libs across partitions + `apex_extracted/` by ABI (`lib` vs `lib64`), parses `linker.config.txt` / `ld.config.*.txt` / `public.libraries*.txt` / `llndk.libraries*.txt` / `vndk*.libraries*.txt` + minimal 9-lib Bionic fallback, and flags `CRITICAL` missing `.so` & 32/64-bit ABI mismatches and `WARNING` VNDK boundary references.
+- **Port Health & UI integration (`port_health.rs`, `PortHealthTab.tsx`):** Added `apex_modules` and `elf_vndk_deps` checks to Pre-Flash Port Health (`SKIP` fallback, clean display paths) plus **APEX / `.capex`** and **ELF / VNDK Audit** sub-views inside **Port Health & Logs**.
+- **3 new audited MCP tools (43 total):** `tsu_inspect_apex` (`read_only: true`), `tsu_extract_apex` (`read_only: false`), and `tsu_audit_elf_deps` (`read_only: true`).
+- **Version bumped to `1.4.0`** across `Cargo.toml`, `Cargo.lock`, `package.json`, `src-tauri/tauri.conf.json`, and PE `ProductVersion=1.4.0` on both `tsu-android-kitchen.exe` and `tsu-mcp.exe`.
+- **Test coverage expanded to 112 unit/smoke tests** (`0` failures, `0` warnings).
+
 ## [1.3.1] - 2027-01-01
 
 ### Added

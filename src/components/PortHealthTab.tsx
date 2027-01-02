@@ -3,21 +3,28 @@ import {
   Activity,
   AlertOctagon,
   AlertTriangle,
+  Box,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
+  FileCode2,
   FileText,
   FolderOpen,
   Info,
+  PackageOpen,
   Play,
+  Search,
   ShieldAlert,
   SkipForward,
   Upload,
 } from "lucide-react";
-import { api } from "../api";
+import { api, fmtBytes } from "../api";
 import type {
+  ApexExtractResult,
+  ApexScanReport,
   BootLogAnalysisReport,
+  ElfAuditReport,
   HealthSeverity,
   PortHealthReport,
 } from "../types";
@@ -27,8 +34,9 @@ interface Props {
   pushLog: (stream: string, line: string) => void;
 }
 
-type SubView = "health" | "logs";
+type SubView = "health" | "apex" | "elf" | "logs";
 type LogFilter = "all" | "avc" | "linker" | "runtime" | "boot";
+type ElfFilter = "all" | "missing_so" | "abi_mismatch" | "vndk_boundary";
 
 export function PortHealthTab({ activeSlug, pushLog }: Props) {
   const [view, setView] = useState<SubView>("health");
@@ -39,6 +47,21 @@ export function PortHealthTab({ activeSlug, pushLog }: Props) {
   const [healthErr, setHealthErr] = useState<string | null>(null);
   const [sevFilter, setSevFilter] = useState<"ALL" | HealthSeverity>("ALL");
   const [expandedCheckId, setExpandedCheckId] = useState<string | null>(null);
+
+  // APEX / .capex Inspector state
+  const [apexBusy, setApexBusy] = useState(false);
+  const [apexReport, setApexReport] = useState<ApexScanReport | null>(null);
+  const [apexErr, setApexErr] = useState<string | null>(null);
+  const [apexQuery, setApexQuery] = useState("");
+  const [apexExtracting, setApexExtracting] = useState<string | null>(null);
+  const [apexExtractRes, setApexExtractRes] = useState<ApexExtractResult | null>(null);
+
+  // ELF / VNDK Auditor state
+  const [elfBusy, setElfBusy] = useState(false);
+  const [elfReport, setElfReport] = useState<ElfAuditReport | null>(null);
+  const [elfErr, setElfErr] = useState<string | null>(null);
+  const [elfFilter, setElfFilter] = useState<ElfFilter>("all");
+  const [elfQuery, setElfQuery] = useState("");
 
   // Offline Log Analyzer state
   const [logPath, setLogPath] = useState("");
@@ -168,11 +191,103 @@ export function PortHealthTab({ activeSlug, pushLog }: Props) {
     ? healthReport.findings.filter((f) => sevFilter === "ALL" || f.severity === sevFilter)
     : [];
 
+  const scanProjectApex = async (explicitPath?: string) => {
+    if (!explicitPath && !activeSlug) {
+      setApexErr("Select an active project or browse a .apex/.capex file first.");
+      return;
+    }
+    setApexBusy(true);
+    setApexErr(null);
+    try {
+      const rep = await api.inspectApex(explicitPath ?? null, explicitPath ? null : activeSlug);
+      setApexReport(rep);
+    } catch (e) {
+      const msg = String(e);
+      setApexErr(msg);
+      pushLog("err", msg);
+    } finally {
+      setApexBusy(false);
+    }
+  };
+
+  const browseApexFile = async () => {
+    const picked = await api.pickFile("Select .apex or .capex module", ["apex", "capex"]);
+    if (picked) {
+      await scanProjectApex(picked);
+    }
+  };
+
+  const handleExtractApex = async (apexPath: string) => {
+    if (!activeSlug) {
+      setApexErr("Select or create an active project first so APEX files extract into work/apex_extracted/.");
+      return;
+    }
+    setApexExtracting(apexPath);
+    setApexErr(null);
+    try {
+      const res = await api.extractApex(activeSlug, apexPath);
+      setApexExtractRes(res);
+    } catch (e) {
+      const msg = String(e);
+      setApexErr(msg);
+      pushLog("err", msg);
+    } finally {
+      setApexExtracting(null);
+    }
+  };
+
+  const runElfAudit = async () => {
+    if (!activeSlug) {
+      setElfErr("Select or create an active project first.");
+      return;
+    }
+    setElfBusy(true);
+    setElfErr(null);
+    try {
+      const rep = await api.auditElfDeps(activeSlug);
+      setElfReport(rep);
+      setElfFilter("all");
+    } catch (e) {
+      const msg = String(e);
+      setElfErr(msg);
+      pushLog("err", msg);
+    } finally {
+      setElfBusy(false);
+    }
+  };
+
+  const filteredApexModules = apexReport
+    ? apexReport.modules.filter((m) => {
+        const q = apexQuery.trim().toLowerCase();
+        if (!q) return true;
+        return (
+          m.name.toLowerCase().includes(q) ||
+          m.filename.toLowerCase().includes(q) ||
+          m.payload_fs.toLowerCase().includes(q) ||
+          (m.partition ?? "").toLowerCase().includes(q)
+        );
+      })
+    : [];
+
+  const filteredElfFindings = elfReport
+    ? elfReport.findings.filter((f) => {
+        if (elfFilter !== "all" && f.kind !== elfFilter) return false;
+        const q = elfQuery.trim().toLowerCase();
+        if (!q) return true;
+        return (
+          f.binary_path.toLowerCase().includes(q) ||
+          f.dependency.toLowerCase().includes(q) ||
+          f.binary_partition.toLowerCase().includes(q) ||
+          f.detail.toLowerCase().includes(q)
+        );
+      })
+    : [];
+
   return (
     <div className="h-full flex flex-col gap-3 min-h-0">
       {/* Top Sub-View Bar */}
-      <div className="bg-[#11161d] border border-[#263241] rounded-md px-3 py-2 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2">
+      <div className="bg-[#11161d] border border-[#263241] rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => setView("health")}
             className={`px-3 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 border transition-colors ${
@@ -185,6 +300,28 @@ export function PortHealthTab({ activeSlug, pushLog }: Props) {
             Pre-Flash Port Health
           </button>
           <button
+            onClick={() => setView("apex")}
+            className={`px-3 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 border transition-colors ${
+              view === "apex"
+                ? "bg-emerald-600/20 border-emerald-500/60 text-emerald-300"
+                : "bg-[#18202a] border-[#263241] text-slate-400 hover:text-slate-100"
+            }`}
+          >
+            <Box className="w-3.5 h-3.5" />
+            APEX / .capex
+          </button>
+          <button
+            onClick={() => setView("elf")}
+            className={`px-3 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 border transition-colors ${
+              view === "elf"
+                ? "bg-emerald-600/20 border-emerald-500/60 text-emerald-300"
+                : "bg-[#18202a] border-[#263241] text-slate-400 hover:text-slate-100"
+            }`}
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            ELF / VNDK Audit
+          </button>
+          <button
             onClick={() => setView("logs")}
             className={`px-3 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 border transition-colors ${
               view === "logs"
@@ -193,7 +330,7 @@ export function PortHealthTab({ activeSlug, pushLog }: Props) {
             }`}
           >
             <FileText className="w-3.5 h-3.5" />
-            Offline Crash / Bootloop Log Analyzer
+            Offline Log Analyzer
           </button>
         </div>
         <div className="text-[11px] font-mono text-slate-400 flex items-center gap-2">
@@ -215,7 +352,7 @@ export function PortHealthTab({ activeSlug, pushLog }: Props) {
                 Unified Pre-Flash Port Health Pipeline
               </div>
               <div className="text-xs text-slate-400 mt-0.5">
-                Chains VINTF, SELinux (checkfc), build.prop critical keys, boot/fstab AVB &amp; encryption, F2FS superblock, and super.img group limits.
+                Chains VINTF, SELinux (checkfc), build.prop critical keys, boot/fstab AVB &amp; encryption, F2FS superblock, super.img group limits, APEX/.capex modules, and ELF/VNDK dependencies.
               </div>
             </div>
             <button
@@ -679,6 +816,351 @@ export function PortHealthTab({ activeSlug, pushLog }: Props) {
                       No AVC denials, linker errors, fatal crashes, or boot/mount panics detected in {logReport.total_lines_scanned} lines.
                     </div>
                   )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* VIEW 2B: APEX / .capex INSPECTOR & FLATTENER                      */}
+      {/* ================================================================= */}
+      {view === "apex" && (
+        <div className="flex-1 flex flex-col gap-3 min-h-0 overflow-hidden">
+          <div className="bg-[#11161d] border border-[#263241] rounded-md p-3 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div>
+              <div className="text-sm font-semibold text-slate-100">
+                APEX &amp; Compressed `.capex` Inspector / Flattener
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                Pure-Rust `apex_manifest.pb` / `apex_manifest.json` metadata parser, payload FS detection (`ext4`/`erofs`/`f2fs`), and Zip-Slip-safe extraction into `work/apex_extracted/`.
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={browseApexFile}
+                disabled={apexBusy}
+                className="px-2.5 py-1.5 rounded border border-[#263241] bg-[#18202a] hover:bg-[#222d3b] text-xs text-slate-200 inline-flex items-center gap-1.5"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Browse .apex / .capex
+              </button>
+              <button
+                onClick={() => scanProjectApex()}
+                disabled={apexBusy || !activeSlug}
+                className="px-3.5 py-1.5 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-slate-950 inline-flex items-center gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5" />
+                {apexBusy ? "Scanning..." : "Scan Project APEX"}
+              </button>
+            </div>
+          </div>
+
+          {apexErr && (
+            <div className="bg-red-950/40 border border-red-800 rounded-md p-2.5 text-xs text-red-200 font-mono shrink-0">
+              {apexErr}
+            </div>
+          )}
+
+          {apexExtractRes && (
+            <div className="bg-emerald-950/30 border border-emerald-800/70 rounded-md p-2.5 text-xs space-y-1 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono font-semibold text-emerald-300">
+                  Extracted {apexExtractRes.format.toUpperCase()} · {apexExtractRes.module_name} (v{apexExtractRes.version})
+                </span>
+                <span className="text-[11px] font-mono text-slate-400">
+                  {apexExtractRes.extracted_files.length} files · {fmtBytes(apexExtractRes.total_extracted_bytes)}
+                </span>
+              </div>
+              <div className="text-[11px] font-mono text-slate-300 break-all">
+                Output: {apexExtractRes.output_dir} · Index: {apexExtractRes.index_json_path}
+              </div>
+              <div className="text-[11px] text-slate-300">{apexExtractRes.payload_unpack_note}</div>
+            </div>
+          )}
+
+          {apexReport ? (
+            <>
+              <div className="bg-[#11161d] border border-[#263241] rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2 text-[11px] font-mono">
+                  <span className="px-2 py-0.5 rounded bg-[#0b0f14] border border-[#263241] text-slate-200">
+                    Total: {apexReport.total_modules}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/70 text-emerald-300">
+                    APEX: {apexReport.apex_count}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-sky-950/60 border border-sky-800/70 text-sky-300">
+                    CAPEX: {apexReport.capex_count}
+                  </span>
+                  {apexReport.error_count > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-red-950/60 border border-red-800/70 text-red-300">
+                      Errors: {apexReport.error_count}
+                    </span>
+                  )}
+                </div>
+                <div className="relative min-w-[220px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={apexQuery}
+                    onChange={(e) => setApexQuery(e.target.value)}
+                    placeholder="Filter module, partition, FS..."
+                    className="w-full bg-[#0b0f14] border border-[#263241] rounded pl-7 pr-2 py-1 text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 bg-[#11161d] border border-[#263241] rounded-md overflow-auto min-h-0">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-[#18202a] border-b border-[#263241] text-[10px] font-mono uppercase text-slate-400">
+                    <tr>
+                      <th className="py-2 px-2.5">Module Name</th>
+                      <th className="py-2 px-2.5 w-28">Version</th>
+                      <th className="py-2 px-2.5 w-20">Format</th>
+                      <th className="py-2 px-2.5 w-24">Payload FS</th>
+                      <th className="py-2 px-2.5 w-24">Partition</th>
+                      <th className="py-2 px-2.5 w-24">Size</th>
+                      <th className="py-2 px-2.5 w-28 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1d2733] font-mono text-[11px]">
+                    {filteredApexModules.map((m) => (
+                      <tr key={m.path} className="hover:bg-[#18202a]/70">
+                        <td className="py-2 px-2.5 text-slate-200">
+                          <div>{m.name}</div>
+                          <div className="text-[10px] text-slate-500 truncate max-w-[360px]">{m.filename}</div>
+                          {m.parse_error && <div className="text-[10px] text-red-400">{m.parse_error}</div>}
+                        </td>
+                        <td className="py-2 px-2.5 text-slate-300">{m.version}</td>
+                        <td className="py-2 px-2.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] uppercase ${
+                              m.format === "capex"
+                                ? "bg-sky-950/60 border-sky-800/70 text-sky-300"
+                                : "bg-emerald-950/60 border-emerald-800/70 text-emerald-300"
+                            }`}
+                          >
+                            {m.format}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2.5">
+                          <span className="px-1.5 py-0.5 rounded bg-[#0b0f14] border border-[#263241] text-amber-300 text-[10px] uppercase">
+                            {m.payload_fs}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2.5 text-slate-400">{m.partition ?? "—"}</td>
+                        <td className="py-2 px-2.5 text-slate-300">{fmtBytes(m.container_size_bytes)}</td>
+                        <td className="py-2 px-2.5 text-right">
+                          <button
+                            onClick={() => handleExtractApex(m.path)}
+                            disabled={!activeSlug || apexExtracting === m.path || Boolean(m.parse_error)}
+                            className="px-2 py-1 rounded border border-emerald-700/70 bg-emerald-950/40 hover:bg-emerald-900/50 disabled:opacity-40 text-emerald-200 text-[10px] inline-flex items-center gap-1"
+                          >
+                            <PackageOpen className="w-3 h-3" />
+                            {apexExtracting === m.path ? "Extracting..." : "Extract"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {filteredApexModules.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-500">
+                          No `.apex` or `.capex` modules matched.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 bg-[#11161d] border border-[#263241] rounded-md flex flex-col items-center justify-center text-center p-6 text-slate-400">
+              <Box className="w-8 h-8 text-emerald-500/70 mb-2" />
+              <div className="text-sm font-medium text-slate-200">Inspect Android 12–16 APEX &amp; `.capex` modules</div>
+              <div className="text-xs text-slate-400 max-w-md mt-1">
+                Click <strong>Scan Project APEX</strong> to discover modules across unpacked partitions (`system/apex`, `system_ext/apex`, `product/apex`, `vendor/apex`) or browse a standalone `.apex`/`.capex` file.
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* VIEW 2C: ELF / VNDK DEPENDENCY AUDITOR                            */}
+      {/* ================================================================= */}
+      {view === "elf" && (
+        <div className="flex-1 flex flex-col gap-3 min-h-0 overflow-hidden">
+          <div className="bg-[#11161d] border border-[#263241] rounded-md p-3 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div>
+              <div className="text-sm font-semibold text-slate-100">
+                ELF32 / ELF64 Shared Library &amp; VNDK Dependency Auditor
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                Pure-Rust `PT_LOAD`/`PT_DYNAMIC` scanner (supports stripped binaries), `linker.config.txt` / `llndk.libraries.txt` rules, 32/64-bit ABI parity, and Treble VNDK boundary checks.
+              </div>
+            </div>
+            <button
+              onClick={runElfAudit}
+              disabled={elfBusy || !activeSlug}
+              className="px-3.5 py-1.5 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-slate-950 inline-flex items-center gap-1.5"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {elfBusy ? "Auditing ELF Tree..." : "Run ELF / VNDK Audit"}
+            </button>
+          </div>
+
+          {elfErr && (
+            <div className="bg-red-950/40 border border-red-800 rounded-md p-2.5 text-xs text-red-200 font-mono shrink-0">
+              {elfErr}
+            </div>
+          )}
+
+          {elfReport ? (
+            <>
+              {/* Severity Summary Cards */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 shrink-0">
+                <div className="bg-[#11161d] border border-[#263241] rounded-md px-3 py-2">
+                  <div className="text-[10px] font-mono uppercase text-slate-400">Scanned ELF Binaries</div>
+                  <div className="text-lg font-mono font-bold text-slate-100">{elfReport.counts.scanned_binaries}</div>
+                  <div className="text-[10px] font-mono text-slate-500">
+                    {elfReport.counts.indexed_libraries_64} lib64 · {elfReport.counts.indexed_libraries_32} lib32 · {elfReport.allowlisted_llndk_count} LLNDK
+                  </div>
+                </div>
+                <button
+                  onClick={() => setElfFilter(elfFilter === "missing_so" ? "all" : "missing_so")}
+                  className={`text-left bg-[#11161d] hover:bg-[#18202a] border rounded-md px-3 py-2 transition-colors ${
+                    elfFilter === "missing_so" ? "border-red-400 ring-1 ring-red-400" : "border-red-800/70"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-red-300">Critical Missing .so</div>
+                  <div className="text-lg font-mono font-bold text-red-300">{elfReport.counts.critical_missing_so}</div>
+                  <div className="text-[10px] font-mono text-slate-500">Unresolved DT_NEEDED</div>
+                </button>
+                <button
+                  onClick={() => setElfFilter(elfFilter === "abi_mismatch" ? "all" : "abi_mismatch")}
+                  className={`text-left bg-[#11161d] hover:bg-[#18202a] border rounded-md px-3 py-2 transition-colors ${
+                    elfFilter === "abi_mismatch" ? "border-red-400 ring-1 ring-red-400" : "border-red-800/70"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-red-300">Critical ABI Mismatch</div>
+                  <div className="text-lg font-mono font-bold text-red-300">{elfReport.counts.critical_abi_mismatch}</div>
+                  <div className="text-[10px] font-mono text-slate-500">32-bit vs 64-bit mismatch</div>
+                </button>
+                <button
+                  onClick={() => setElfFilter(elfFilter === "vndk_boundary" ? "all" : "vndk_boundary")}
+                  className={`text-left bg-[#11161d] hover:bg-[#18202a] border rounded-md px-3 py-2 transition-colors ${
+                    elfFilter === "vndk_boundary" ? "border-amber-400 ring-1 ring-amber-400" : "border-amber-800/70"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-amber-300">VNDK Boundary Warnings</div>
+                  <div className="text-lg font-mono font-bold text-amber-300">{elfReport.counts.warning_vndk_boundary}</div>
+                  <div className="text-[10px] font-mono text-slate-500">
+                    {elfReport.linker_config_files.length} linker config(s) parsed
+                  </div>
+                </button>
+              </div>
+
+              {/* Filter Chips & Search */}
+              <div className="bg-[#11161d] border border-[#263241] rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "all", label: `All (${elfReport.findings.length})` },
+                      { id: "missing_so", label: `Missing .so (${elfReport.counts.critical_missing_so})` },
+                      { id: "abi_mismatch", label: `ABI Mismatch (${elfReport.counts.critical_abi_mismatch})` },
+                      { id: "vndk_boundary", label: `VNDK Warning (${elfReport.counts.warning_vndk_boundary})` },
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      onClick={() => setElfFilter(chip.id)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-mono border transition-colors ${
+                        elfFilter === chip.id
+                          ? "bg-emerald-600/20 border-emerald-500/60 text-emerald-300"
+                          : "bg-[#18202a] border-[#263241] text-slate-400 hover:text-slate-100"
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative min-w-[240px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={elfQuery}
+                    onChange={(e) => setElfQuery(e.target.value)}
+                    placeholder="Search binary, missing .so, partition..."
+                    className="w-full bg-[#0b0f14] border border-[#263241] rounded pl-7 pr-2 py-1 text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              {/* Findings Table */}
+              <div className="flex-1 bg-[#11161d] border border-[#263241] rounded-md overflow-auto min-h-0">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-[#18202a] border-b border-[#263241] text-[10px] font-mono uppercase text-slate-400">
+                    <tr>
+                      <th className="py-2 px-2.5 w-24">Severity</th>
+                      <th className="py-2 px-2.5 w-28">Kind</th>
+                      <th className="py-2 px-2.5">Binary Path</th>
+                      <th className="py-2 px-2.5 w-44">Dependency</th>
+                      <th className="py-2 px-2.5">Remediation</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1d2733] text-[11px]">
+                    {filteredElfFindings.map((f, idx) => (
+                      <tr key={idx} className="hover:bg-[#18202a]/70 align-top">
+                        <td className="py-2 px-2.5 font-mono">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] ${
+                              f.severity === "CRITICAL"
+                                ? "bg-red-950/70 border-red-700/80 text-red-300"
+                                : "bg-amber-950/70 border-amber-700/80 text-amber-300"
+                            }`}
+                          >
+                            {f.severity}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2.5 font-mono text-slate-300">
+                          <div>{f.kind}</div>
+                          <div className="text-[10px] text-slate-500">{f.binary_partition} · {f.binary_abi}</div>
+                        </td>
+                        <td className="py-2 px-2.5 font-mono text-slate-200 break-all">{f.binary_path}</td>
+                        <td className="py-2 px-2.5 font-mono text-red-300 break-all">{f.dependency || "—"}</td>
+                        <td className="py-2 px-2.5 text-slate-300">
+                          <div className="text-slate-400 text-[10px] mb-0.5">{f.detail}</div>
+                          <div className="flex items-start justify-between gap-2">
+                            <span>{f.remediation}</span>
+                            <button
+                              onClick={() => copyText(`elf_${idx}`, f.remediation)}
+                              className="px-1.5 py-0.5 rounded border border-[#263241] bg-[#18202a] text-[10px] font-mono text-slate-300 hover:text-slate-100 shrink-0"
+                            >
+                              {copiedKey === `elf_${idx}` ? "Copied" : "Copy"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {filteredElfFindings.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-emerald-300 font-mono">
+                          {elfReport.findings.length === 0
+                            ? `All ${elfReport.counts.scanned_binaries} ELF binaries resolved cleanly with 0 missing .so or ABI mismatches.`
+                            : "No ELF findings match the current filter/search."}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 bg-[#11161d] border border-[#263241] rounded-md flex flex-col items-center justify-center text-center p-6 text-slate-400">
+              <FileCode2 className="w-8 h-8 text-emerald-500/70 mb-2" />
+              <div className="text-sm font-medium text-slate-200">Audit shared libraries &amp; VNDK namespaces offline</div>
+              <div className="text-xs text-slate-400 max-w-md mt-1">
+                Click <strong>Run ELF / VNDK Audit</strong> to scan `work/partitions/` and `work/apex_extracted/` for missing `DT_NEEDED` libraries, 32-bit vs. 64-bit ABI mismatches, and vendor-to-system private library violations.
               </div>
             </div>
           )}

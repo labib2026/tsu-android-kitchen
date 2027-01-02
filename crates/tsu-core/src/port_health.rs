@@ -6,8 +6,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+use crate::apex::scan_apex_modules;
 use crate::bin_manager::BinManager;
 use crate::boot_repack::{inspect_boot_summary, list_unpacked_boot_workspaces};
+use crate::elf_audit::audit_workspace_elf_deps;
 use crate::error::TsuResult;
 use crate::f2fs::{check_f2fs_tools, inspect_f2fs_file};
 use crate::project_manager::{clean_display_path, validate_slug, ProjectManager};
@@ -864,6 +866,174 @@ async fn check_f2fs_and_super_health(
     }
 }
 
+fn check_apex_health(project_dir: &Path, findings: &mut Vec<PortHealthFinding>) {
+    let parts_dir = project_dir.join("work/partitions");
+    if !parts_dir.is_dir() {
+        findings.push(PortHealthFinding {
+            check_id: "apex_modules".to_string(),
+            category: "APEX".to_string(),
+            severity: HealthSeverity::Skip,
+            summary: "Skipped APEX/.capex audit: no unpacked partitions directory found.".to_string(),
+            target_path: Some(clean_display_path(&parts_dir)),
+            remediation: "Unpack system, system_ext, product, or vendor partitions to audit APEX/.capex modules.".to_string(),
+        });
+        return;
+    }
+
+    match scan_apex_modules(project_dir) {
+        Ok(report) if report.total_modules == 0 => {
+            findings.push(PortHealthFinding {
+                check_id: "apex_modules".to_string(),
+                category: "APEX".to_string(),
+                severity: HealthSeverity::Skip,
+                summary: "Skipped APEX/.capex audit: no .apex or .capex modules discovered in unpacked partitions.".to_string(),
+                target_path: Some(clean_display_path(&parts_dir)),
+                remediation: "Unpack partitions containing apex/ modules (system/apex, vendor/apex, etc.).".to_string(),
+            });
+        }
+        Ok(report) => {
+            let mut fs_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for m in &report.modules {
+                *fs_counts.entry(m.payload_fs.clone()).or_insert(0) += 1;
+            }
+            let fs_summary: String = fs_counts
+                .into_iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            if report.error_count > 0 {
+                findings.push(PortHealthFinding {
+                    check_id: "apex_modules".to_string(),
+                    category: "APEX".to_string(),
+                    severity: HealthSeverity::Critical,
+                    summary: format!(
+                        "{} corrupt/unparseable APEX container(s) out of {} discovered ({} .apex, {} .capex; payload FS: {}).",
+                        report.error_count, report.total_modules, report.apex_count, report.capex_count, fs_summary
+                    ),
+                    target_path: report.modules.iter().find(|m| m.parse_error.is_some()).map(|m| m.path.clone()),
+                    remediation: "Open Port Health & Logs -> APEX / .capex Inspector to identify and re-extract or replace corrupt APEX containers.".to_string(),
+                });
+            } else {
+                findings.push(PortHealthFinding {
+                    check_id: "apex_modules".to_string(),
+                    category: "APEX".to_string(),
+                    severity: HealthSeverity::Pass,
+                    summary: format!(
+                        "Audited {} APEX module(s) ({} .apex, {} .capex; payload FS: {}) with 0 container errors.",
+                        report.total_modules, report.apex_count, report.capex_count, fs_summary
+                    ),
+                    target_path: report.modules.first().map(|m| m.path.clone()),
+                    remediation: "No action needed. Extract .capex/.apex modules in APEX Inspector if ELF library inspection inside APEX payloads is required.".to_string(),
+                });
+            }
+        }
+        Err(e) => {
+            findings.push(PortHealthFinding {
+                check_id: "apex_modules".to_string(),
+                category: "APEX".to_string(),
+                severity: HealthSeverity::Warning,
+                summary: format!("APEX scan error: {e}"),
+                target_path: Some(clean_display_path(&parts_dir)),
+                remediation: "Verify unpacked partition permissions and retry.".to_string(),
+            });
+        }
+    }
+}
+
+fn check_elf_vndk_health(project_dir: &Path, findings: &mut Vec<PortHealthFinding>) {
+    let parts_dir = project_dir.join("work/partitions");
+    let apex_dir = project_dir.join("work/apex_extracted");
+    if !parts_dir.is_dir() && !apex_dir.is_dir() {
+        findings.push(PortHealthFinding {
+            check_id: "elf_vndk_deps".to_string(),
+            category: "ELF / VNDK".to_string(),
+            severity: HealthSeverity::Skip,
+            summary: "Skipped ELF/VNDK dependency audit: no unpacked partitions or apex_extracted/ tree found.".to_string(),
+            target_path: Some(clean_display_path(&parts_dir)),
+            remediation: "Unpack system and vendor partitions to audit shared library DT_NEEDED dependencies and ABI parity.".to_string(),
+        });
+        return;
+    }
+
+    match audit_workspace_elf_deps(project_dir) {
+        Ok(report) if report.counts.scanned_binaries == 0 => {
+            findings.push(PortHealthFinding {
+                check_id: "elf_vndk_deps".to_string(),
+                category: "ELF / VNDK".to_string(),
+                severity: HealthSeverity::Skip,
+                summary: "Skipped ELF/VNDK audit: 0 ELF binaries found in unpacked workspace.".to_string(),
+                target_path: Some(clean_display_path(&parts_dir)),
+                remediation: "Unpack partitions containing bin/ and lib/lib64/ ELF binaries.".to_string(),
+            });
+        }
+        Ok(report) => {
+            let crit = report.counts.critical_missing_so + report.counts.critical_abi_mismatch;
+            let warn = report.counts.warning_vndk_boundary + report.counts.warning_other;
+            let sample_target = report
+                .findings
+                .first()
+                .map(|f| f.binary_path.clone())
+                .or_else(|| Some(clean_display_path(&parts_dir)));
+
+            if crit > 0 {
+                findings.push(PortHealthFinding {
+                    check_id: "elf_vndk_deps".to_string(),
+                    category: "ELF / VNDK".to_string(),
+                    severity: HealthSeverity::Critical,
+                    summary: format!(
+                        "ELF/VNDK audit ({} binaries): {} missing .so, {} ABI mismatch(es), {} VNDK warning(s).",
+                        report.counts.scanned_binaries,
+                        report.counts.critical_missing_so,
+                        report.counts.critical_abi_mismatch,
+                        report.counts.warning_vndk_boundary
+                    ),
+                    target_path: sample_target,
+                    remediation: "Open Port Health & Logs -> ELF / VNDK Audit to resolve missing DT_NEEDED libraries and 32/64-bit ABI mismatches before flashing.".to_string(),
+                });
+            } else if warn > 0 {
+                findings.push(PortHealthFinding {
+                    check_id: "elf_vndk_deps".to_string(),
+                    category: "ELF / VNDK".to_string(),
+                    severity: HealthSeverity::Warning,
+                    summary: format!(
+                        "ELF/VNDK audit ({} binaries): 0 missing .so, {} VNDK namespace warning(s), {} other warning(s).",
+                        report.counts.scanned_binaries,
+                        report.counts.warning_vndk_boundary,
+                        report.counts.warning_other
+                    ),
+                    target_path: sample_target,
+                    remediation: "Review cross-partition VNDK boundary references in ELF / VNDK Audit and verify linker.config.txt / llndk.libraries.txt.".to_string(),
+                });
+            } else {
+                findings.push(PortHealthFinding {
+                    check_id: "elf_vndk_deps".to_string(),
+                    category: "ELF / VNDK".to_string(),
+                    severity: HealthSeverity::Pass,
+                    summary: format!(
+                        "ELF/VNDK audit passed: {} binaries scanned ({} 32-bit, {} 64-bit libs indexed), 0 missing .so, 0 ABI mismatches.",
+                        report.counts.scanned_binaries,
+                        report.counts.indexed_libraries_32,
+                        report.counts.indexed_libraries_64
+                    ),
+                    target_path: sample_target,
+                    remediation: "No action needed.".to_string(),
+                });
+            }
+        }
+        Err(e) => {
+            findings.push(PortHealthFinding {
+                check_id: "elf_vndk_deps".to_string(),
+                category: "ELF / VNDK".to_string(),
+                severity: HealthSeverity::Warning,
+                summary: format!("ELF/VNDK audit error: {e}"),
+                target_path: Some(clean_display_path(&parts_dir)),
+                remediation: "Check workspace directory readability and retry.".to_string(),
+            });
+        }
+    }
+}
+
 pub async fn run_port_health_audit(
     pm: &ProjectManager,
     bin_mgr: &BinManager,
@@ -881,6 +1051,8 @@ pub async fn run_port_health_audit(
     check_build_props_health(pm, slug, &project_dir, &mut findings);
     check_boot_and_fstab_health(pm, slug, &project_dir, &mut findings);
     check_f2fs_and_super_health(&project_dir, bin_mgr, &mut findings).await;
+    check_apex_health(&project_dir, &mut findings);
+    check_elf_vndk_health(&project_dir, &mut findings);
 
     Ok(build_port_health_report(slug, findings))
 }
@@ -991,5 +1163,50 @@ mod tests {
         assert!(report.counts.warning >= 1);
         assert_eq!(report.findings[0].severity, HealthSeverity::Critical);
         assert!(report.findings[0].check_id == "props.ro_treble_enabled");
+    }
+
+    #[tokio::test]
+    async fn tdd_v140_port_health_includes_apex_and_elf_vndk_ranked() {
+        let dir = tempdir().unwrap();
+        let pm = ProjectManager::new(dir.path().to_path_buf());
+        pm.create_project("v140_port", "V140 Port").unwrap();
+        let pdir = pm.project_dir("v140_port").unwrap();
+        let apex_dir = pdir.join("work/partitions/system/apex");
+        fs::create_dir_all(&apex_dir).unwrap();
+        {
+            use std::io::Write;
+            let f = fs::File::create(apex_dir.join("com.test.mod.apex")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("apex_manifest.json", opts).unwrap();
+            zw.write_all(br#"{"name":"com.test.mod","version":34}"#).unwrap();
+            let mut ext4 = vec![0u8; 4096];
+            ext4[1024 + 0x38..1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+            zw.start_file("apex_payload.img", opts).unwrap();
+            zw.write_all(&ext4).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let bin_mgr = BinManager::new(Path::new(r"D:\my-own-android_kitchen\bin").to_path_buf());
+        let report = run_port_health_audit(&pm, &bin_mgr, "v140_port")
+            .await
+            .unwrap();
+        assert!(
+            report.findings.iter().any(|f| f.check_id == "apex_modules"),
+            "expected apex_modules check in PortHealthReport"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.check_id == "elf_vndk_deps"),
+            "expected elf_vndk_deps check in PortHealthReport"
+        );
+        for pair in report.findings.windows(2) {
+            assert!(pair[0].severity <= pair[1].severity, "findings must stay severity-sorted");
+        }
+        for f in &report.findings {
+            if let Some(ref tp) = f.target_path {
+                assert!(!tp.starts_with(r"\\?\"), "verbatim prefix leaked: {tp}");
+            }
+        }
     }
 }

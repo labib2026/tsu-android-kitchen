@@ -11,6 +11,7 @@ use rmcp::{
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
+use tsu_core::apex::{extract_apex_to_workspace, scan_apex_modules};
 use tsu_core::apk_lab::{
     decompile_apk, install_framework, rebuild_apk, scan_apks, sign_and_align_apk,
 };
@@ -23,6 +24,7 @@ use tsu_core::boot_repack::{
     FstabPatchOptions, RamdiskCodec,
 };
 use tsu_core::diff_engine::diff_trees;
+use tsu_core::elf_audit::audit_project_elf_deps;
 use tsu_core::elf_deps::check_elf_deps;
 use tsu_core::f2fs::{repack_f2fs_partition, F2fsRepackOptions};
 use tsu_core::fault_log::parse_fault_log;
@@ -494,7 +496,29 @@ struct AnalyzeBootLogParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PortHealthAuditParams {
-    #[schemars(description = "Active project slug under the configured projects directory to audit across VINTF, SELinux, build.prop, boot/fstab, F2FS, and super.img")]
+    #[schemars(description = "Active project slug under the configured projects directory to audit across VINTF, SELinux, build.prop, boot/fstab, F2FS, super.img, APEX, and ELF/VNDK")]
+    project_slug: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InspectApexParams {
+    #[schemars(description = "Optional absolute path to a .apex/.capex file or partition directory inside projects/ or TSU_BACKUP_ROOT")]
+    path: Option<String>,
+    #[schemars(description = "Optional project slug (scans projects/<slug>/work/partitions/*/apex when path is omitted)")]
+    project_slug: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExtractApexParams {
+    #[schemars(description = "Active project slug (extracts strictly into projects/<project_slug>/work/apex_extracted/<module_name>/)")]
+    project_slug: String,
+    #[schemars(description = "Absolute path to a .apex or .capex file inside projects/ or TSU_BACKUP_ROOT")]
+    apex_path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AuditElfDepsParams {
+    #[schemars(description = "Active project slug to audit across work/partitions/ and work/apex_extracted/ for DT_NEEDED, ABI parity, and VNDK/linker boundaries")]
     project_slug: String,
 }
 
@@ -1888,6 +1912,73 @@ impl TsuMcpServer {
         }
         .await;
         self.record_audit("tsu_run_port_health_audit", "verified", target, true, &res);
+        res
+    }
+
+    #[tool(description = "Read-only pure-Rust APEX and .capex inspector. Scans a single .apex/.capex file, partition directory, or active project for module name, version (apex_manifest.pb/json), format (apex/capex), and payload filesystem magic (ext4/erofs/f2fs).")]
+    async fn tsu_inspect_apex(
+        &self,
+        Parameters(params): Parameters<InspectApexParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = params
+            .path
+            .clone()
+            .or_else(|| params.project_slug.clone())
+            .unwrap_or_else(|| "missing".to_string());
+        let res = (|| {
+            let scan_path = match params.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => self.validate_read_path(p)?,
+                None => {
+                    let slug = params
+                        .project_slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            McpError::invalid_params(
+                                "Provide either 'path' or 'project_slug'".to_string(),
+                                None,
+                            )
+                        })?;
+                    validate_slug(slug).map_err(Self::to_mcp_err)?;
+                    self.pm.project_dir(slug).map_err(Self::to_mcp_err)?
+                }
+            };
+            let report = scan_apex_modules(&scan_path).map_err(Self::to_mcp_err)?;
+            Self::json_ok(&report)
+        })();
+        self.record_audit("tsu_inspect_apex", "read", target, true, &res);
+        res
+    }
+
+    #[tool(description = "Safely extracts and flattens a .apex or .capex container strictly into projects/<project_slug>/work/apex_extracted/<module_name>/, unwrapping .capex original_apex, enforcing Zip-Slip/size bounds, and emitting apex_index.json.")]
+    async fn tsu_extract_apex(
+        &self,
+        Parameters(params): Parameters<ExtractApexParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = format!("{}:{}", params.project_slug, params.apex_path);
+        let res = (|| {
+            let safe_apex = self.validate_read_path(&params.apex_path)?;
+            let out = extract_apex_to_workspace(&self.pm, &params.project_slug, &safe_apex)
+                .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&out)
+        })();
+        self.record_audit("tsu_extract_apex", "patched", target, false, &res);
+        res
+    }
+
+    #[tool(description = "Read-only pure-Rust ELF32/ELF64 & VNDK dependency auditor for an active project. Parses PT_LOAD/PT_DYNAMIC (including stripped binaries), linker.config.txt / llndk.libraries.txt rules, and flags CRITICAL missing .so libs, CRITICAL 32/64-bit ABI mismatches, and WARNING VNDK namespace violations.")]
+    async fn tsu_audit_elf_deps(
+        &self,
+        Parameters(params): Parameters<AuditElfDepsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target = params.project_slug.clone();
+        let res = (|| {
+            let report = audit_project_elf_deps(&self.pm, &params.project_slug)
+                .map_err(Self::to_mcp_err)?;
+            Self::json_ok(&report)
+        })();
+        self.record_audit("tsu_audit_elf_deps", "verified", target, true, &res);
         res
     }
 }

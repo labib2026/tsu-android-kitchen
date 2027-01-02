@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  ApexExtractResult,
+  ApexScanReport,
   ApkActionResult,
   ApkFileInfo,
   ApkLabWorkspace,
@@ -20,6 +22,7 @@ import type {
   CilCompileWithFixes,
   DebloatResult,
   DtbExtractResult,
+  ElfAuditReport,
   ElfDepsReport,
   F2fsRepackOptions,
   F2fsToolStatus,
@@ -365,6 +368,15 @@ export const api = {
     }),
   runPortHealthAudit: (projectSlug: string) =>
     invoke<PortHealthReport>("run_port_health_audit_cmd", { projectSlug }),
+  inspectApex: (path?: string | null, projectSlug?: string | null) =>
+    invoke<ApexScanReport>("inspect_apex_cmd", {
+      path: path ?? null,
+      projectSlug: projectSlug ?? null,
+    }),
+  extractApex: (projectSlug: string, apexPath: string) =>
+    invoke<ApexExtractResult>("extract_apex_cmd", { projectSlug, apexPath }),
+  auditElfDeps: (projectSlug: string) =>
+    invoke<ElfAuditReport>("audit_elf_deps_cmd", { projectSlug }),
   pickFile: async (title: string, extensions?: string[]): Promise<string | null> => {
     const res = await open({
       multiple: false,
